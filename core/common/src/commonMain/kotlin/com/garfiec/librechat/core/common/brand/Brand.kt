@@ -19,9 +19,10 @@ object Brand {
     const val MEDIA_FOLDER = "LID.IA"
 
     // PENDENTE-PUBLICACAO: set to the published privacy policy URL before store release.
-    val PRIVACY_POLICY_URL: String? = null
+    // NOTE: https://lideri.cloud/privacidade returned 404 at commit time — publish the page there.
+    val PRIVACY_POLICY_URL: String? = "https://lideri.cloud/privacidade"
 
     // PENDENTE-SUPORTE: Lideri's support inbox for Settings › About › Report a problem. While null the
     // row is hidden; upstream's support address (the original author's) must never ship in this app.
-    val SUPPORT_EMAIL: String? = null
+    val SUPPORT_EMAIL: String? = "suporte@lideri.cloud"
 }
