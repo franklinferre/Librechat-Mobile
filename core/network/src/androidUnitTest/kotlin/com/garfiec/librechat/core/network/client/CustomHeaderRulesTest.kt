@@ -1,5 +1,6 @@
 package com.garfiec.librechat.core.network.client
 
+import com.garfiec.librechat.core.model.server.HeaderRejection
 import com.google.common.truth.Truth.assertThat
 import io.ktor.http.HeadersBuilder
 import io.ktor.http.HttpHeaders
@@ -51,7 +52,10 @@ class CustomHeaderRulesTest {
 
     @Test
     fun `rejects names the transport or the app owns`() {
-        listOf("Authorization", "user-agent", "Host", "Accept", "Content-Length", "TE").forEach { name ->
+        listOf(
+            "Authorization", "user-agent", "Host", "Accept", "Content-Length", "TE",
+            "Origin", "Sec-Fetch-Site", "sec-fetch-mode", "Sec-Fetch-Dest", "Sec-Fetch-User",
+        ).forEach { name ->
             assertThat(CustomHeaderRules.validateName(name)).isEqualTo(HeaderRejection.ReservedName)
         }
     }

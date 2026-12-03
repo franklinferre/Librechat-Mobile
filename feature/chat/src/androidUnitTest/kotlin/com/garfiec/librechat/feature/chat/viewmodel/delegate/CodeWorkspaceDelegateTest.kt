@@ -45,6 +45,7 @@ import com.google.common.truth.Truth.assertThat
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,6 +91,7 @@ class CodeWorkspaceDelegateTest {
         var status: Result<CodeEnvironmentStatus>,
         var saved: Result<SavedCodeDecision> = Result.Success(SavedCodeDecision(null, null)),
         var move: CodeDecisionMove = CodeDecisionMove.Failed(unknownOutcome = false),
+        var savedGate: CompletableDeferred<Unit>? = null,
     ) : CodeEnvironmentRepository {
         var statusCalls = 0
         var savedCalls = 0
@@ -100,6 +102,7 @@ class CodeWorkspaceDelegateTest {
         }
         override suspend fun savedDecision(conversationId: String): Result<SavedCodeDecision> {
             savedCalls++
+            savedGate?.await()
             return saved
         }
         override suspend fun moveDecision(
@@ -225,6 +228,25 @@ class CodeWorkspaceDelegateTest {
             poll.testScheduler.advanceTimeBy(20_000)
             assertThat(environments.statusCalls).isEqualTo(1)
             poll.testScheduler.advanceTimeBy(11_000)
+            assertThat(environments.statusCalls).isEqualTo(2)
+        }
+    }
+
+    @Test
+    fun `a backgrounded chat reads no machine status until it returns`() {
+        val poll = TestScope(UnconfinedTestDispatcher())
+        val clock = object : Clock {
+            override fun now() = Instant.fromEpochMilliseconds(poll.testScheduler.currentTime)
+        }
+        val environments = FakeEnvironments(ready(switchboard))
+        withDelegate(state(), environments, scope = poll, clock = clock) { _, delegate ->
+            assertThat(environments.statusCalls).isEqualTo(1)
+            poll.testScheduler.advanceTimeBy(9_500)
+            delegate.onForeground(false)
+            assertThat(environments.statusCalls).isEqualTo(1)
+            poll.testScheduler.advanceTimeBy(60_000)
+            assertThat(environments.statusCalls).isEqualTo(1)
+            delegate.onForeground(true)
             assertThat(environments.statusCalls).isEqualTo(2)
         }
     }
@@ -389,6 +411,43 @@ class CodeWorkspaceDelegateTest {
     }
 
     @Test
+    fun `the transition sheet is disabled while a reply runs`() {
+        val environments = FakeEnvironments(
+            ready(switchboard),
+            saved = Result.Success(SavedCodeDecision(CodeEnvironmentMode.WITHOUT_ATTACHED, null)),
+        )
+        withDelegate(state(conversationId = "c1"), environments, moveVersions = true) { flow, _ ->
+            assertThat(flow.value.codeWorkspace.transition?.canConfirm).isTrue()
+            flow.update { it.copy(content = MessagesState(isStreaming = true)) }
+            val transition = flow.value.codeWorkspace.transition
+            assertThat(transition?.canConfirm).isFalse()
+            assertThat(transition?.busy).isTrue()
+        }
+    }
+
+    @Test
+    fun `a folded chat stays folded while a reply runs`() {
+        val environments = FakeEnvironments(ready(switchboard), saved = savedAttached)
+        withDelegate(state(conversationId = "c1"), environments, moveVersions = true) { flow, _ ->
+            assertThat(flow.value.codeWorkspace.folded).isTrue()
+            flow.update { it.copy(content = MessagesState(isStreaming = true)) }
+            assertThat(flow.value.codeWorkspace.folded).isTrue()
+        }
+    }
+
+    @Test
+    fun `a saved decision being re-read holds the send`() {
+        val gate = CompletableDeferred<Unit>()
+        val environments = FakeEnvironments(ready(switchboard), saved = savedAttached, savedGate = gate)
+        withDelegate(state(conversationId = "c1"), environments) { flow, _ ->
+            assertThat(flow.value.codeWorkspace.visible).isFalse()
+            assertThat(flow.value.codeWorkspace.holdsSend).isTrue()
+            gate.complete(Unit)
+            assertThat(flow.value.codeWorkspace.holdsSend).isFalse()
+        }
+    }
+
+    @Test
     fun `a move keeps the chat's approval mode rather than the last one picked anywhere`() {
         val open = CodeEnvironmentPermissionField(listOf("allow", "ask"))
         val machine = mbp.copy(
@@ -472,6 +531,28 @@ class CodeWorkspaceDelegateTest {
             delegate.refresh()
             assertThat(flow.value.codeWorkspace.confirming).isNull()
             assertThat(delegate.submissionForSend()).isEqualTo(CodeWorkspaceSubmission.NONE)
+        }
+    }
+
+    @Test
+    fun `a failed turn queued behind a notice still holds the send`() {
+        val environments = FakeEnvironments(ready(switchboard), saved = Result.Error())
+        withDelegate(state(), environments) { flow, delegate ->
+            assertThat(delegate.submissionForSend()?.mode).isEqualTo(CodeEnvironmentMode.ATTACHED)
+            flow.update {
+                it.copy(
+                    conversation = it.conversation.copy(conversationId = "c1"),
+                    content = MessagesState(isStreaming = true),
+                )
+            }
+            flow.update {
+                it.copy(
+                    content = MessagesState(isStreaming = false),
+                    error = ChatNotice.QUEUE_RESTORED_TO_COMPOSER.marker(),
+                    queuedNotices = listOf("boom"),
+                )
+            }
+            assertThat(flow.value.codeWorkspace.confirming).isEqualTo(CodeConfirming.FAILED)
         }
     }
 

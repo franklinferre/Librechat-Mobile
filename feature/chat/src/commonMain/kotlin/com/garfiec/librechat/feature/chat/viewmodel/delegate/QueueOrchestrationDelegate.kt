@@ -93,15 +93,6 @@ class QueueOrchestrationDelegate(
         }
     }
 
-    private fun ChatUiState.enforcedSpecRestored(): Boolean {
-        if (!gates.serverQueueEnforcedAgentSpecSupported) return false
-        val active = activeSpec ?: return false
-        val preset = active.preset ?: return false
-        return preset.endpoint == EndpointConstants.AGENTS &&
-            preset.agentId == selectedModel &&
-            modelSpecs?.list.orEmpty().count { it.name == active.name } == 1
-    }
-
     /**
      * Marks [spec] as one the SERVER will admit and run, or returns it unchanged for the legacy
      * local drain.
@@ -134,11 +125,7 @@ class QueueOrchestrationDelegate(
      */
     private fun serverOwnedSpec(spec: QueuedMessage): QueuedMessage {
         val state = handle.state
-        if (!state.gates.serverQueueSupported) return spec
-        if (state.modelSpecs.requiresSpec && !state.enforcedSpecRestored()) return spec
-        // Without v2 the server would run the turn under the machine's own permissions.
-        if (spec.codeWorkspace?.approvalMode != null && !state.gates.serverQueueApprovalModeSupported) return spec
-        if (state.selectedEndpoint != EndpointConstants.AGENTS) return spec
+        if (!state.serverCanOwn(spec)) return spec
         if (!state.isStreaming) return spec
         val parentMessageId = state.displayMessages.lastOrNull()?.message?.messageId
             ?.let(queueAnchor) ?: return spec
@@ -253,7 +240,7 @@ class QueueOrchestrationDelegate(
         // address to withdraw (its POST unanswered or unconfirmed) could never be committed, so it
         // is refused now rather than after the user has typed. Same refusal the × gives.
         if (!item.isWithdrawable()) {
-            reportWithdrawRefused()
+            reportWithdrawRefused(item)
             return
         }
         beginQueuedEdit(item, index)
@@ -262,7 +249,7 @@ class QueueOrchestrationDelegate(
     /** Whether [QueuedTurnDelegate.cancel] can succeed for this row at all: local, addressed, or
      *  refused with nothing committed. */
     private fun QueuedMessage.isWithdrawable(): Boolean =
-        server == null || server.id != null || server.status == QueuedTurnServerState.Status.Rejected
+        server == null || server?.id != null || server?.status == QueuedTurnServerState.Status.Rejected
 
     /** Drops every trace of server ownership, leaving a row the local drain may send. */
     private fun QueuedMessage.asLegacyRow(): QueuedMessage = copy(
@@ -294,14 +281,15 @@ class QueueOrchestrationDelegate(
             reportQueueBusy()
             return
         }
-        uploadIntakeDelegate.withUploadGate(handle.state.inputText.trim()) { text ->
+        uploadIntakeDelegate.withUploadGate(handle.state.inputText.trim()) {
             // The upload wait is async — bail if the edit was cancelled (or replaced) meanwhile.
             if (handle.state.editingQueuedItem != session) return@withUploadGate
             if (withdrawingForEdit != null) {
                 reportQueueBusy()
                 return@withUploadGate
             }
-            val edited = sendDispatchDelegate.buildSendSpec(text)?.let { spec ->
+            // Read at fire time: the field stays editable while the upload wait runs.
+            val edited = sendDispatchDelegate.buildSendSpec(handle.state.inputText.trim())?.let { spec ->
                 spec.copy(
                     localId = session.original.localId,
                     quotes = handle.state.pendingQuotes.takeIf { quotesSupportedOn(spec.endpoint) }.orEmpty(),
@@ -363,7 +351,7 @@ class QueueOrchestrationDelegate(
         handle.scope.launch {
             try {
                 if (!queuedTurnDelegate.cancel(current)) {
-                    reportWithdrawRefused()
+                    reportWithdrawRefused(current)
                     return@launch
                 }
                 // A withdrawal that landed applied a receipt, which retires the row. One still
@@ -438,9 +426,16 @@ class QueueOrchestrationDelegate(
         handle.setError(ChatNotice.QUEUE_WITHDRAW_BUSY.marker())
     }
 
-    /** A withdrawal the server declined. Shared, so the × and the tap-to-edit read the same. */
-    private fun reportWithdrawRefused() {
-        handle.setError(ChatNotice.QUEUE_WITHDRAW_REFUSED.marker())
+    /**
+     * A withdrawal of [row] that was refused. Shared, so the × and the tap-to-edit read the same;
+     * "from the server" only for a row the server confirmed holding.
+     */
+    private fun reportWithdrawRefused(row: QueuedMessage) {
+        val notice = when (row.server?.id) {
+            null -> ChatNotice.QUEUE_WITHDRAW_UNCONFIRMED
+            else -> ChatNotice.QUEUE_WITHDRAW_REFUSED
+        }
+        handle.setError(notice.marker())
     }
 
     fun cancelQueued(localId: String) {
@@ -459,8 +454,8 @@ class QueueOrchestrationDelegate(
         // An unconfirmed delivery: its window expired with no id, so nothing can withdraw it and
         // it refuses every drain. Upstream's × dismisses it locally, leaving the server to run it
         // if it did land. Only the × — an edit would resend words the server may already hold.
-        if (item.server.status == QueuedTurnServerState.Status.Uncertain &&
-            item.server.reconciliationExpired
+        if (item.server?.status == QueuedTurnServerState.Status.Uncertain &&
+            item.server?.reconciliationExpired == true
         ) {
             queueDelegate.cancel(localId)
             tryResumeDrain()
@@ -493,7 +488,7 @@ class QueueOrchestrationDelegate(
                     // be handed one, so its × is a permanent no-op while the row itself refuses
                     // every drain. Silence made that read as a dead button on a row the UI has
                     // already labelled as needing attention.
-                    reportWithdrawRefused()
+                    reportWithdrawRefused(item)
                     return@launch
                 }
                 // Re-checked after the round trip, not only before it: an edit session opened while
@@ -535,7 +530,7 @@ class QueueOrchestrationDelegate(
      */
     fun sendQueuedNow() {
         val refused = handle.state.messageQueue.firstOrNull {
-            it.server?.status == QueuedTurnServerState.Status.Rejected && it.server.id != null
+            it.server?.status == QueuedTurnServerState.Status.Rejected && it.server?.id != null
         }
         if (refused == null) {
             queueDelegate.resume()
@@ -637,4 +632,25 @@ class QueueOrchestrationDelegate(
             state.gates.serverQueueSupported
         queuedTurnDelegate.ensurePolling(state.conversationId.takeIf { eligible })
     }
+}
+
+/**
+ * Whether the server's queue could run [spec] as this client would send it: also what a steer
+ * needs before it may be promoted to a server queued turn.
+ */
+internal fun ChatUiState.serverCanOwn(spec: QueuedMessage): Boolean {
+    if (!gates.serverQueueSupported) return false
+    if (modelSpecs.requiresSpec && !enforcedSpecRestored()) return false
+    // Without v2 the server would run the turn under the machine's own permissions.
+    if (spec.codeWorkspace?.approvalMode != null && !gates.serverQueueApprovalModeSupported) return false
+    return selectedEndpoint == EndpointConstants.AGENTS
+}
+
+private fun ChatUiState.enforcedSpecRestored(): Boolean {
+    if (!gates.serverQueueEnforcedAgentSpecSupported) return false
+    val active = activeSpec ?: return false
+    val preset = active.preset ?: return false
+    return preset.endpoint == EndpointConstants.AGENTS &&
+        preset.agentId == selectedModel &&
+        modelSpecs?.list.orEmpty().count { it.name == active.name } == 1
 }

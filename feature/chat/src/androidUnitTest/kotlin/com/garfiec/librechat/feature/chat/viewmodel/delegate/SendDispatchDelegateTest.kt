@@ -4,19 +4,22 @@ import com.garfiec.librechat.core.common.EndpointConstants
 import com.garfiec.librechat.core.common.ToolConstants
 import com.garfiec.librechat.core.common.identity.ActiveAccountProvider
 import com.garfiec.librechat.core.data.datastore.SettingsDataStore
-import com.garfiec.librechat.core.data.endpoint.EndpointDispatch
-import com.garfiec.librechat.core.data.repository.ChatRepository
 import com.garfiec.librechat.core.data.repository.DraftRepository
 import com.garfiec.librechat.core.model.EndpointConfig
 import com.garfiec.librechat.core.model.Preset
 import com.garfiec.librechat.core.model.ReasoningOverride
+import com.garfiec.librechat.core.model.code.CodeEnvironmentMode
+import com.garfiec.librechat.core.model.code.CodeWorkspaceSelection
+import com.garfiec.librechat.core.model.code.CodeWorkspaceSubmission
 import com.garfiec.librechat.core.model.config.ModelSpec
 import com.garfiec.librechat.core.model.config.ModelSpecs
+import com.garfiec.librechat.core.model.endpoint.EndpointDispatch
 import com.garfiec.librechat.feature.chat.components.AttachedFile
 import com.garfiec.librechat.feature.chat.viewmodel.ChatRequestBuilder
 import com.garfiec.librechat.feature.chat.viewmodel.ChatStateHandle
 import com.garfiec.librechat.feature.chat.viewmodel.ChatUiState
 import com.garfiec.librechat.feature.chat.viewmodel.ComposerState
+import com.garfiec.librechat.feature.chat.viewmodel.ConversationMetaState
 import com.garfiec.librechat.feature.chat.viewmodel.DraftUndo
 import com.garfiec.librechat.feature.chat.viewmodel.FeatureGatesState
 import com.garfiec.librechat.feature.chat.viewmodel.MessagesState
@@ -77,17 +80,22 @@ class SendDispatchDelegateTest {
         val recorder = Recorder()
         val delegate = SendDispatchDelegate(
             handle = SendDispatchHandle(ChatStateHandle(flow, scope)),
-            chatRepository = mockk<ChatRepository>(relaxed = true),
+            chatRepository = recorder.chatRepository,
             draftRepository = mockk<DraftRepository>(relaxed = true),
             settingsDataStore = settingsDataStore,
             fileHandler = fileHandler,
             requestBuilder = ChatRequestBuilder { flow.value },
             activeAccountProvider = mockk<ActiveAccountProvider>(relaxed = true),
-            beginStreaming = { _, spec -> recorder.begun += spec },
+            beginStreaming = { _, spec, drainedSpec ->
+                recorder.begun += spec
+                recorder.drained += drainedSpec
+            },
             launchStream = {},
             onComparisonSendStart = {},
             buildAddedConvo = { _, _, _ -> null },
             turnSkillsOn = { recorder.skillsTurnedOn++ },
+            codeWorkspace = { recorder.liveWorkspace },
+            onDrainHeld = { recorder.drainHeld += it },
         )
         try {
             scope.body(flow, delegate, recorder)
@@ -100,7 +108,11 @@ class SendDispatchDelegateTest {
 
     private class Recorder {
         val begun = mutableListOf<QueuedMessage>()
+        val drained = mutableListOf<QueuedMessage?>()
         var skillsTurnedOn = 0
+        val chatRepository = RecordingChatRepository()
+        var liveWorkspace: CodeWorkspaceSubmission? = CodeWorkspaceSubmission.NONE
+        val drainHeld = mutableListOf<QueuedMessage>()
     }
 
     @Test
@@ -155,6 +167,16 @@ class SendDispatchDelegateTest {
     }
 
     @Test
+    fun `a send clears every notice, queued ones too`() = dispatchTest(streaming = false) { flow, delegate, _ ->
+        flow.value = flow.value.copy(error = "a", queuedNotices = listOf("b", "c"))
+
+        delegate.sendNow("hello")
+
+        assertThat(flow.value.error).isNull()
+        assertThat(flow.value.queuedNotices).isEmpty()
+    }
+
+    @Test
     fun `a committed send takes the chips and turns Skills on`() =
         dispatchTest(streaming = false) { flow, delegate, recorder ->
             delegate.sendNow("hello")
@@ -198,6 +220,69 @@ class SendDispatchDelegateTest {
             assertThat(sent).isTrue()
             testScheduler.runCurrent()
             coVerify(exactly = 0) { settingsDataStore.incrementModelUsage(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `only a drain is tagged for requeue, with the spec it was given`() =
+        dispatchTest(streaming = false) { flow, delegate, recorder ->
+            val spec = QueuedMessage(
+                localId = "q1",
+                text = "hi",
+                choice = ModelChoice.Raw("anthropic", "claude-haiku-4-5"),
+                dispatch = dispatch("anthropic"),
+            )
+            fun idle() {
+                flow.value = flow.value.copy(content = flow.value.content.copy(isStreaming = false))
+            }
+
+            assertThat(delegate.doSendWithSpec(spec, drained = true)).isTrue()
+            idle()
+            assertThat(delegate.doSendWithSpec(spec)).isTrue()
+            idle()
+            assertThat(delegate.sendAppText("x")).isTrue()
+
+            assertThat(recorder.drained).hasSize(3)
+            assertThat(recorder.drained[0]).isSameInstanceAs(spec)
+            assertThat(recorder.begun[0]).isNotSameInstanceAs(spec)
+            assertThat(recorder.drained[1]).isNull()
+            assertThat(recorder.drained[2]).isNull()
+        }
+
+    private fun heldDrain(flow: MutableStateFlow<ChatUiState>) = QueuedMessage(
+        localId = "q1",
+        text = "hi",
+        choice = ModelChoice.Raw(EndpointConstants.AGENTS, "agent_dev"),
+        dispatch = dispatch(EndpointConstants.AGENTS),
+        codeWorkspace = null,
+    ).also { flow.value = flow.value.copy(conversation = ConversationMetaState(conversationId = "c1")) }
+
+    @Test
+    fun `a drained turn whose workspace is held is handed back, not sent`() =
+        dispatchTest(streaming = false) { flow, delegate, recorder ->
+            val spec = heldDrain(flow)
+            recorder.liveWorkspace = null
+
+            val sent = delegate.doSendWithSpec(spec)
+
+            assertThat(sent).isFalse()
+            assertThat(recorder.drainHeld).containsExactly(spec)
+            assertThat(recorder.chatRepository.sent).isEmpty()
+            assertThat(recorder.begun).isEmpty()
+        }
+
+    @Test
+    fun `a drained turn held when queued sends the decision the chat holds now`() =
+        dispatchTest(streaming = false) { flow, delegate, recorder ->
+            val spec = heldDrain(flow)
+            val attached = CodeWorkspaceSubmission(
+                mode = CodeEnvironmentMode.ATTACHED,
+                workspaces = listOf(CodeWorkspaceSelection("garfie-mbp", "switchboard")),
+            )
+            recorder.liveWorkspace = attached
+
+            assertThat(delegate.doSendWithSpec(spec)).isTrue()
+            assertThat(recorder.chatRepository.sent.single().codeWorkspace).isEqualTo(attached)
+            assertThat(recorder.drainHeld).isEmpty()
         }
 
     private fun withReasoning(flow: MutableStateFlow<ChatUiState>, model: String, override: ReasoningOverride) {

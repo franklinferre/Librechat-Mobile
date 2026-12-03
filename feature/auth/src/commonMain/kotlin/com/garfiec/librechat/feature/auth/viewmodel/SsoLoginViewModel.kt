@@ -1,8 +1,8 @@
 package com.garfiec.librechat.feature.auth.viewmodel
 
-import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.garfiec.librechat.core.common.result.ApiException
 import com.garfiec.librechat.core.common.result.Result
 import com.garfiec.librechat.core.data.datastore.ServerDataStore
 import com.garfiec.librechat.core.data.repository.AccountSwitcher
@@ -13,30 +13,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-
-/**
- * Why a type and not a message: the server's `?error=` value is a machine code (`AUTH_FAILED`), and
- * since upstream dropped `failureMessage` a rejected callback is a bare redirect to `/oauth/error`
- * carrying nothing at all. Neither is renderable prose, so the screen owns the wording.
- */
-@Immutable
-sealed interface SsoLoginError {
-    /** The provider or the server's callback rejected the sign-in. [code] is diagnostic only. */
-    data class Provider(val code: String?) : SsoLoginError
-
-    /** The round-trip finished but no `refreshToken` cookie appeared. The primary failure signal. */
-    data object CaptureFailed : SsoLoginError
-
-    /** Token-exchange failure. [message] is already screened by `Throwable.toSafeError`. */
-    data class Exchange(val message: String?) : SsoLoginError
-}
-
-@Immutable
-data class SsoLoginUiState(
-    val isLoading: Boolean = false,
-    val error: SsoLoginError? = null,
-    val isLoggedIn: Boolean = false,
-)
 
 class SsoLoginViewModel(
     private val authRepository: AuthRepository,
@@ -68,7 +44,14 @@ class SsoLoginViewModel(
                     _uiState.update { it.copy(isLoading = false, isLoggedIn = true) }
                 is Result.Error ->
                     _uiState.update {
-                        it.copy(isLoading = false, error = SsoLoginError.Exchange(result.message))
+                        it.copy(
+                            isLoading = false,
+                            error = if (result.exception is ApiException) {
+                                SsoLoginError.ExchangeRejected
+                            } else {
+                                SsoLoginError.Exchange(result.message)
+                            },
+                        )
                     }
                 is Result.Loading -> Unit
             }

@@ -34,6 +34,7 @@ import com.garfiec.librechat.feature.chat.viewmodel.CodeApprovalOption
 import com.garfiec.librechat.feature.chat.viewmodel.CodeCheckoutMode
 import com.garfiec.librechat.feature.chat.viewmodel.CodeConfirming
 import com.garfiec.librechat.feature.chat.viewmodel.CodeWorkspaceHandle
+import com.garfiec.librechat.feature.chat.viewmodel.latestNotice
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -63,9 +64,10 @@ import kotlin.time.Instant
  *   the chat has a coding agent, and again whenever a run ends: the first turn is what records it.
  *   Until it is known the send waits; if it cannot be read the send carries nothing, which keeps
  *   whatever the server recorded.
- * - **Status is polled every [POLL_MS]** while the row is visible and the app is in front, 30 s
- *   after a 429/503/504, and never again for a machine that answered 404. One read is always made when
- *   the set of machines changes, since the row's visibility itself depends on it.
+ * - **Status is read only while the chat is in front** (not paused): every [POLL_MS] while the row is visible,
+ *   30 s after a 429/503/504, and never again for a machine that answered 404. One read is always made
+ *   when the set of machines changes (or on return, if it changed while paused), since the row's
+ *   visibility itself depends on it.
  * - **A saved chat's decision changes only through a transition** (move, attach, detach, recover:
  *   `PATCH …/decision`). The send waits while one is in flight, and the server's answer becomes the
  *   saved decision. A refusal as `locked`, or a write whose outcome is unknown, re-reads it.
@@ -193,6 +195,7 @@ class CodeWorkspaceDelegate(
                     resolution, d.mode, b, b?.let { st[it] }, open, att,
                     transitionChoices = choices,
                     moving = isMoving,
+                    streaming = inputs.isStreaming,
                     confirming = confirming,
                 )
                 val requested = requestedApprovalMode(
@@ -214,8 +217,8 @@ class CodeWorkspaceDelegate(
         // A rejection that names the workspace: refresh the machines and tint the chip. A failed
         // turn that carried a decision also re-reads what the server recorded.
         handle.scope.launch {
-            handle.stateFlow.map { it.error }.distinctUntilChanged().collect { error ->
-                if (error != null) reconcileAfterFailedTurn()
+            handle.stateFlow.map { it.latestNotice }.distinctUntilChanged().collect { error ->
+                if (error != null) reconcileAfterFailedTurn(error)
                 val reason = error?.let(StreamErrorType::codeWorkspaceReasonOfMarker) ?: return@collect
                 if (reason.needsWorkspaceAttention) {
                     attention.value = true
@@ -226,12 +229,12 @@ class CodeWorkspaceDelegate(
     }
 
     /** Web's `reconcileFailedCodeDecision`: only a turn that sent a decision, once it has ended. */
-    private fun reconcileAfterFailedTurn() {
+    private fun reconcileAfterFailedTurn(notice: String?) {
         val state = handle.state
         val conversationId = state.conversationId ?: return
         // A notice (`CODE_WORKSPACE_SENT_WITHOUT`, an upload or rename failure, a refused send) is
         // not a turn the server ran and failed: nothing it did can have changed the decision.
-        val failedTurn = state.error?.startsWith(ChatNotice.MARKER_PREFIX) == false
+        val failedTurn = notice?.startsWith(ChatNotice.MARKER_PREFIX) == false
         if (!sentDecision || state.isStreaming || !failedTurn) return
         sentDecision = false
         startReconcile(conversationId)
@@ -331,7 +334,7 @@ class CodeWorkspaceDelegate(
         }
         if (wasStreaming && !streaming && conversationId != null) {
             saved.value = null
-            reconcileAfterFailedTurn()
+            reconcileAfterFailedTurn(handle.state.latestNotice)
             // Settled either way: a later error (a notice, an unrelated failure) is not this turn's.
             sentDecision = false
         }
@@ -452,7 +455,7 @@ class CodeWorkspaceDelegate(
         if (target == pollTarget) return
         pollTarget = target
         pollJob?.cancel()
-        if (ids.isEmpty()) return
+        if (ids.isEmpty() || !foreground.value) return
         pollJob = handle.scope.launch { poll(ids, active) }
     }
 

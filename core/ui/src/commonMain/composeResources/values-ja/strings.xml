@@ -303,6 +303,8 @@
     <string name="acl_error_busy">このアクセスに対する別の変更を処理中です。しばらくしてからもう一度お試しください。</string>
     <string name="acl_error_unavailable">現在アクセスを変更できません。しばらくしてからもう一度お試しください。</string>
     <string name="acl_error_audit_unavailable">サーバーが変更を記録できなかったため、アクセスは変更されませんでした。しばらくしてからもう一度お試しください。</string>
+    <string name="acl_error_principal_preparation_failed">共有先のユーザーまたはグループを準備できませんでした。もう一度お試しください。</string>
+    <string name="acl_error_directory_unavailable">ディレクトリを利用できません。しばらくしてからもう一度お試しください。</string>
     <string name="acl_error_load">アクセスできるユーザーを読み込めませんでした。</string>
     <string name="bookmarks">ブックマーク</string>
     <string name="bookmark_new">新しいブックマーク</string>
@@ -349,7 +351,9 @@
     <string name="pr_checks_none">なし</string>
     <string name="pr_state">状態: %1$s</string>
     <string name="pr_checks">チェック: %1$s</string>
-    <string name="pr_menu_subtitle">%1$s · チェック%2$s</string>
+    <string name="pr_menu_subtitle_passing">%1$s · チェック成功</string>
+    <string name="pr_menu_subtitle_failing">%1$s · チェック失敗</string>
+    <string name="pr_menu_subtitle_running">%1$s · チェック実行中</string>
     <string name="pr_menu_subtitle_no_checks">%1$s · チェックなし</string>
     <string name="pr_open_in_github">GitHub で開く</string>
     <string name="pr_open_in_gitlab">GitLab で開く</string>
@@ -404,4 +408,5 @@
     <string name="artifacts_mode_shadcnui_desc">ボタン・フォーム・カードなどの既製部品 (shadcn/ui) も AI に教え、見栄えのよいインタラクティブなアプリにします。AI が読むメッセージが長くなるため、返答が遅くなることがあります。</string>
     <string name="artifacts_mode_custom">自分の指示のみ</string>
     <string name="artifacts_mode_custom_desc">組み込みのガイドをオフにし、AI はあなたが書いたカスタム指示だけに従います。指示に作り方がないと、アーティファクトを作らないことがあります。</string>
+    <string name="topbar_more_options">その他のオプション</string>
 </resources>

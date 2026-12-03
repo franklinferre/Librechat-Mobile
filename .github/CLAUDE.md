@@ -4,7 +4,7 @@ Setup runbooks for every release workflow: `docs/RELEASING.md`.
 
 ## Apple App Store upload — `.github/workflows/appstore.yml`
 - **Manual only** (`workflow_dispatch`, required `tag`); cutting a GitHub release never uploads to Apple.
-- One `upload` job on `xcode-27` (Xcode pinned, see Environment), `environment: release` (reviewer-gated secrets).
+- One `upload` job on `xcode-27` (Xcode pinned, see Environment), `environment: release` (holds the secrets).
 - Xcode **cloud signing** via an App Store Connect API key: no certificates or profiles stored anywhere;
   `-allowProvisioningUpdates` manages them.
 - Archives the tag with scheme `iosApp AppStore`, configuration `Release-AppStore`
@@ -46,6 +46,17 @@ Setup runbooks for every release workflow: `docs/RELEASING.md`.
 - Both F-Droid workflows alert **only** via GitHub's failed-workflow email (reproduce: the release publisher;
   watch: whoever last changed its `cron:` line); nothing posts to issues or releases. GitHub disables
   scheduled workflows after 60 days without repository activity.
+
+## Website — `.github/workflows/pages.yml`
+- Triggers: push to `develop` touching the site, the demo or the UI modules it renders (the `paths:` list),
+  a release published or edited (What's new reads the Highlights, often added after publishing;
+  drafts skip), and `workflow_dispatch`. A module the demo newly depends on goes in `paths:`, and so
+  does any other directory `assembleSite` copies (`:feature:chat`'s `files/web`).
+- Always builds `develop` (a release run would otherwise check out its tag's older site), with
+  `-Plibrechat.web=true -Psite.strict :web:demo:assembleSite` and full history (tags feed
+  Compatibility and the home page's tested range) and deploys `web/demo/build/site` to GitHub Pages
+  (repo settings: Pages source = GitHub Actions; the `github-pages` environment allows `develop` and tags
+  `v*`, since a release run's ref is its tag). Strict fails the deploy when a generated page can't be filled.
 
 ## CI — `.github/workflows/ci.yml`
 Triggers: push to `develop`, PRs targeting `develop`. Concurrency cancels in-progress runs on the same branch.

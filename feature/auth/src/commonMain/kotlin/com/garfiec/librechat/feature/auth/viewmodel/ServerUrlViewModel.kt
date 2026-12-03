@@ -1,85 +1,37 @@
 package com.garfiec.librechat.feature.auth.viewmodel
 
-import androidx.compose.runtime.Immutable
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.garfiec.librechat.core.common.brand.ServerLock
 import com.garfiec.librechat.core.common.extensions.serverHostLabel
 import com.garfiec.librechat.core.common.identity.cleanServerUrl
 import com.garfiec.librechat.core.common.identity.serverOrigin
-import com.garfiec.librechat.core.common.result.FailureKind
+import com.garfiec.librechat.core.common.result.AccessGatewayException
 import com.garfiec.librechat.core.common.result.Result
-import com.garfiec.librechat.core.common.result.message
 import com.garfiec.librechat.core.common.result.suspendRunCatching
 import com.garfiec.librechat.core.data.datastore.AccountEntry
 import com.garfiec.librechat.core.data.datastore.AccountRoster
 import com.garfiec.librechat.core.data.datastore.ServerDataStore
+import com.garfiec.librechat.core.data.gate.GateAccess
+import com.garfiec.librechat.core.data.gate.GateSignInResult
 import com.garfiec.librechat.core.data.repository.AccountSwitcher
 import com.garfiec.librechat.core.data.repository.ConfigRepository
-import com.garfiec.librechat.core.data.repository.HeaderWriteFailure
 import com.garfiec.librechat.core.data.repository.HeaderWriteResult
+import com.garfiec.librechat.core.data.repository.ServerProbeFailure
 import com.garfiec.librechat.core.data.repository.ServerRepository
 import com.garfiec.librechat.core.data.repository.ServerResolution
+import com.garfiec.librechat.core.model.auth.DEFAULT_GATE_CLIENT_ID
 import com.garfiec.librechat.core.model.config.StartupConfig
 import com.garfiec.librechat.core.network.client.CustomHeaderRules
-import com.garfiec.librechat.core.network.client.HeaderRejection
 import com.garfiec.librechat.core.ui.components.CustomHeaderRow
 import com.garfiec.librechat.core.ui.components.toPairs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-
-/**
- * A rejected header row, as the row index plus the machine-readable reason. Deliberately not a
- * message: `:core:network` has no string resources and this module's strings live in its own
- * `composeResources`, so the mapping to text belongs in the composable.
- */
-@Immutable
-data class HeaderFieldError(val index: Int, val reason: HeaderRejection)
-
-/** A server the roster's accounts are on, as the "Your servers" shortcut shows it. */
-@Immutable
-data class KnownServer(
-    val url: String,
-    /** The address without its scheme; the path stays, so two subpath servers on one host differ. */
-    val label: String,
-    val host: String,
-    val accountCount: Int,
-)
-
-@Immutable
-data class ServerUrlUiState(
-    val url: String = "",
-    val isLoading: Boolean = false,
-    val error: String? = null,
-    val isValidated: Boolean = false,
-    val showHttpWarning: Boolean = false,
-    val showAdvanced: Boolean = false,
-    val customHeaders: List<CustomHeaderRow> = emptyList(),
-    val headerError: HeaderFieldError? = null,
-    /**
-     * The stored headers could not be read, so [customHeaders] is empty because nothing loaded, not
-     * because nothing is configured. Rendered as a warning: an unlabelled empty editor reads as the
-     * credential having been lost.
-     */
-    val headersLoadFailed: Boolean = false,
-    /**
-     * Why the typed headers could not be persisted, or null. Connect stops on any of these rather
-     * than probing, because a probe without the credential fails as an opaque connection error and
-     * sends the user to fix a URL that was never the problem.
-     */
-    val headersSaveFailure: HeaderWriteFailure? = null,
-    /** Servers of the accounts on this device, most recently used first. */
-    val knownServers: List<KnownServer> = emptyList(),
-    /** The app is pinned to one server: the screen only connects to it and never shows the URL field. */
-    val isLocked: Boolean = false,
-    /** Classification of [error], so the locked screen can swap URL-centric wording for its own copy. */
-    val errorKind: FailureKind? = null,
-) {
-    /** The failure is "can't reach the host" (offline, DNS, timeout) rather than a server verdict. */
-    val isUnreachable: Boolean get() = errorKind == FailureKind.Network || errorKind == FailureKind.Timeout
-}
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 internal fun knownServersOf(entries: List<AccountEntry>): List<KnownServer> =
     entries.groupBy { it.serverUrl }
@@ -88,7 +40,7 @@ internal fun knownServersOf(entries: List<AccountEntry>): List<KnownServer> =
         .map { (url, accounts) ->
             KnownServer(
                 url = url,
-                label = url.substringAfter("://").trimEnd('/'),
+                label = serverLabel(url),
                 host = url.serverHostLabel(),
                 accountCount = accounts.size,
             )
@@ -110,10 +62,6 @@ internal fun knownServersOf(entries: List<AccountEntry>): List<KnownServer> =
  *   ([AccountSwitcher.beginAdd]) instead of the global store, and the config rides on that session
  *   for the add-mode login screen instead of being published. The field starts empty; the live
  *   server is the first of [ServerUrlUiState.knownServers].
- *
- * When the app is pinned to a server ([ServerLock]) the normal mode does not ask for an address: it
- * connects to the locked one on creation, ignoring any saved URL, and [retry] repeats the attempt.
- * Add-account mode is unaffected.
  */
 class ServerUrlViewModel(
     private val serverDataStore: ServerDataStore,
@@ -121,9 +69,11 @@ class ServerUrlViewModel(
     private val configRepository: ConfigRepository,
     private val accountSwitcher: AccountSwitcher,
     private val accountRoster: AccountRoster,
+    private val savedStateHandle: SavedStateHandle,
     private val serverLock: ServerLock,
     private val addAccount: Boolean = false,
     private val cleartextBlockedForDomainNames: Boolean = platformBlocksCleartextToDomainNames,
+    private val gateAccess: GateAccess? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ServerUrlUiState())
@@ -147,18 +97,15 @@ class ServerUrlViewModel(
             _uiState.value = ServerUrlUiState(url = serverLock.url.orEmpty(), isLoading = true, isLocked = true)
             validateAndConnect()
         } else {
-            prefillFromSavedServer()
+            restoreDraft()
         }
-    }
-
-    private fun prefillFromSavedServer() {
         viewModelScope.launch {
             accountRoster.entriesFlow().collect { entries ->
                 _uiState.value = _uiState.value.copy(knownServers = knownServersOf(entries))
             }
         }
         viewModelScope.launch {
-            if (addAccount) return@launch
+            if (addAccount || connectsToLockedServer) return@launch
             // awaitBaseUrl (not getBaseUrl) so a cold-start relaunch doesn't read "" before
             // ServerDataStore's async warm-up resolves, which would skip pre-filling the saved URL.
             val existingUrl = serverDataStore.awaitBaseUrl()
@@ -198,7 +145,9 @@ class ServerUrlViewModel(
             headerError = null,
             headersLoadFailed = false,
             headersSaveFailure = null,
+            gate = null,
         )
+        saveDraft()
         validateAndConnect()
     }
 
@@ -206,7 +155,31 @@ class ServerUrlViewModel(
         // Deliberately does not re-key the saved headers: this fires per keystroke, and deriveServerId
         // throws on partial input. The header set is committed against the final URL on Connect.
         userEdited = true
-        _uiState.value = _uiState.value.copy(url = url, error = null, errorKind = null)
+        _uiState.value = _uiState.value.copy(url = url, error = null, gate = null)
+        saveDraft()
+    }
+
+    /**
+     * What the user typed outlives the process, header values included: Android may kill it while
+     * the user is in another app copying a gateway secret. Written on every edit, read once in init.
+     */
+    private fun saveDraft() {
+        val state = _uiState.value
+        val draft = ServerUrlDraft(state.url, state.customHeaders.map { SavedHeader(it.name, it.value) }, headersEdited)
+        savedStateHandle[KEY_DRAFT] = Json.encodeToString(ServerUrlDraft.serializer(), draft)
+    }
+
+    private fun restoreDraft() {
+        val raw = savedStateHandle.get<String>(KEY_DRAFT) ?: return
+        val draft = runCatching { Json.decodeFromString(ServerUrlDraft.serializer(), raw) }.getOrNull() ?: return
+        userEdited = true
+        headersEdited = draft.headersEdited
+        _uiState.value = _uiState.value.copy(
+            url = draft.url,
+            customHeaders = draft.headers.map { CustomHeaderRow(it.name, it.value) },
+            // Open after a removal too: Connect will clear the stored headers, which must stay visible.
+            showAdvanced = draft.headersEdited || draft.headers.isNotEmpty(),
+        )
     }
 
     /**
@@ -222,6 +195,11 @@ class ServerUrlViewModel(
         _uiState.value = _uiState.value.copy(isValidated = false)
     }
 
+    /** Locked builds have no URL to resubmit: Retry simply repeats the pinned-server attempt. */
+    fun retry() {
+        if (connectsToLockedServer) validateAndConnect()
+    }
+
     fun toggleAdvanced() {
         _uiState.value = _uiState.value.copy(showAdvanced = !_uiState.value.showAdvanced)
     }
@@ -233,6 +211,7 @@ class ServerUrlViewModel(
             headerError = null,
             headersSaveFailure = null,
         )
+        saveDraft()
     }
 
     fun removeHeaderRow(index: Int) {
@@ -244,6 +223,7 @@ class ServerUrlViewModel(
             headerError = null,
             headersSaveFailure = null,
         )
+        saveDraft()
     }
 
     private fun markHeadersEdited() {
@@ -268,24 +248,20 @@ class ServerUrlViewModel(
             headerError = null,
             headersSaveFailure = null,
         )
-    }
-
-    /** Repeats the connect attempt to the locked server after a failure. No-op when not locked. */
-    fun retry() {
-        if (connectsToLockedServer) validateAndConnect()
+        saveDraft()
     }
 
     fun validateAndConnect() {
         val url = cleanServerUrl(_uiState.value.url)
         if (url.isBlank()) {
-            _uiState.value = _uiState.value.copy(error = "Please enter a server URL")
+            _uiState.value = _uiState.value.copy(error = ServerUrlError.EmptyUrl)
             return
         }
 
         // Show warning dialog if user enters an HTTP URL
         if (url.startsWith("http://", ignoreCase = true)) {
             if (cleartextBlockedForDomainNames && hostIsQualifiedDomainName(url)) {
-                _uiState.value = _uiState.value.copy(error = FailureKind.CleartextBlocked.message())
+                _uiState.value = _uiState.value.copy(error = ServerUrlError.Cleartext)
                 return
             }
             _uiState.value = _uiState.value.copy(showHttpWarning = true)
@@ -333,7 +309,6 @@ class ServerUrlViewModel(
             _uiState.value = _uiState.value.copy(
                 isLoading = true,
                 error = null,
-                errorKind = null,
                 headerError = null,
                 headersSaveFailure = null,
             )
@@ -391,7 +366,14 @@ class ServerUrlViewModel(
                 // Nothing was stored for this attempt. An add session left over from an earlier,
                 // abandoned attempt is dropped so no staged state outlives it.
                 if (addAccount) accountSwitcher.cancelAdd()
-                showError(resolution.error)
+                val gateBlock = resolution.error.exception as? AccessGatewayException
+                // A refused stored token (407) names no portal; the one it was signed in at does.
+                val portal = gateBlock?.let { it.portalUrl ?: gateAccess?.signInDetails(url)?.portalUrl }
+                if (portal != null && gateAccess != null) {
+                    showGate(url, portal)
+                } else {
+                    showError(resolution.reason.toServerUrlError(resolution.error))
+                }
             }
             is ServerResolution.Resolved -> {
                 val winner = resolution.url
@@ -420,7 +402,7 @@ class ServerUrlViewModel(
                 } else {
                     val prepared = suspendRunCatching { accountSwitcher.prepareForSignIn(winner) }
                     if (prepared.isFailure) {
-                        showError(Result.Error(prepared.exceptionOrNull()))
+                        showError(ServerUrlError.Generic)
                         return
                     }
                     configRepository.publishStartupConfig(resolution.config)
@@ -430,25 +412,120 @@ class ServerUrlViewModel(
         }
     }
 
-    private fun showError(error: Result.Error) {
+    private fun showGate(serverUrl: String, portalUrl: String) {
+        val previous = _uiState.value.gate
         _uiState.value = _uiState.value.copy(
             isLoading = false,
-            error = error.message ?: "Could not connect to server",
-            errorKind = error.kind,
+            error = null,
+            gate = GateUi(
+                portalHost = portalUrl.substringAfter("://").substringBefore('/').substringBefore('?')
+                    .substringAfterLast('@').substringBefore(':'),
+                isAuthelia = portalUrl.substringAfter('?', "").split('&').any { it.startsWith("rm=") },
+                clientId = previous?.clientId.orEmpty(),
+                portalUrl = portalUrl,
+                serverUrl = serverUrl,
+            ),
         )
+        val access = gateAccess ?: return
+        viewModelScope.launch {
+            val storedClient = access.signInDetails(serverUrl)?.clientId
+            val offersBrowser = access.offersBrowserSignIn(portalUrl)
+            updateGate {
+                it.copy(
+                    browserSignIn = offersBrowser,
+                    clientId = it.clientId.ifBlank { storedClient?.takeIf { id -> id != DEFAULT_GATE_CLIENT_ID }.orEmpty() },
+                )
+            }
+        }
+    }
+
+    private fun updateGate(transform: (GateUi) -> GateUi) {
+        val gate = _uiState.value.gate ?: return
+        _uiState.value = _uiState.value.copy(gate = transform(gate))
+    }
+
+    fun onGateClientIdChanged(clientId: String) = updateGate { it.copy(clientId = clientId, problem = null) }
+
+    /** The primary action while a gate is shown: the browser sign-in, or the page when that's all there is. */
+    fun signInToGate() {
+        val gate = _uiState.value.gate ?: return
+        val access = gateAccess ?: return
+        if (gate.busy || gate.browserSignIn == null) return
+        if (gate.browserSignIn == false) {
+            openGatePage()
+            return
+        }
+        updateGate { it.copy(busy = true, problem = null) }
+        viewModelScope.launch {
+            val clientId = gate.clientId.trim().ifBlank { DEFAULT_GATE_CLIENT_ID }
+            when (val result = access.signIn(gate.serverUrl, gate.portalUrl, clientId)) {
+                GateSignInResult.Success -> reconnectThroughGate(gate.serverUrl)
+                GateSignInResult.Cancelled -> updateGate { it.copy(busy = false) }
+                GateSignInResult.NoProvider -> updateGate { it.copy(busy = false, browserSignIn = false) }
+                is GateSignInResult.UnknownClient -> showGateProblem(GateProblem.UnknownClient(result.clientId))
+                is GateSignInResult.RedirectNotRegistered ->
+                    showGateProblem(GateProblem.RedirectNotRegistered(result.clientId))
+                is GateSignInResult.Refused -> showGateProblem(GateProblem.Refused(result.description))
+                is GateSignInResult.Failed -> showGateProblem(GateProblem.Failed)
+            }
+        }
+    }
+
+    private fun showGateProblem(problem: GateProblem) {
+        val clientProblem = problem is GateProblem.UnknownClient || problem is GateProblem.RedirectNotRegistered
+        updateGate { it.copy(busy = false, problem = problem) }
+        // The fix for a client problem is the client id field, which lives under Advanced.
+        if (clientProblem) _uiState.value = _uiState.value.copy(showAdvanced = true)
+    }
+
+    /** The gate's own sign-in page in the app, for a gate with no usable OAuth client. */
+    fun openGatePage() = updateGate { it.copy(pageSignIn = true, problem = null) }
+
+    fun dismissGatePage() = updateGate { it.copy(pageSignIn = false) }
+
+    /** The page sign-in ended on the server with the gate's session [cookies] in the jar. */
+    fun onGatePageSignedIn(cookies: String) {
+        val gate = _uiState.value.gate ?: return
+        val access = gateAccess ?: return
+        updateGate { it.copy(pageSignIn = false, busy = true) }
+        viewModelScope.launch {
+            access.savePageSignIn(gate.serverUrl, gate.portalUrl, cookies)
+            reconnectThroughGate(gate.serverUrl)
+        }
+    }
+
+    private fun reconnectThroughGate(serverUrl: String) {
+        _uiState.value = _uiState.value.copy(gate = null)
+        doValidateAndConnect(serverUrl)
+    }
+
+    private fun showError(error: ServerUrlError) {
+        _uiState.value = _uiState.value.copy(isLoading = false, error = error)
     }
 
     /** Starts the add session on [url] with its config attached; the error when it can't. */
-    private suspend fun commitPendingServer(url: String, config: StartupConfig): Result.Error? {
+    private suspend fun commitPendingServer(url: String, config: StartupConfig): ServerUrlError? {
         // beginAdd requires a resolved active account; the switcher only offers "add" while one is
         // live, but a logout/expiry racing the tap must surface as an error, not a crash.
         val begun = suspendRunCatching { accountSwitcher.beginAdd(url) }
         if (begun.isFailure) {
-            return Result.Error(begun.exceptionOrNull(), "Could not start adding an account. Try again.")
+            return ServerUrlError.AddAccountFailed
         }
         accountSwitcher.attachPendingConfig(config)
         return null
     }
+}
+
+private fun ServerProbeFailure.toServerUrlError(error: Result.Error): ServerUrlError = when (this) {
+    ServerProbeFailure.Unreachable -> ServerUrlError.Unreachable
+    ServerProbeFailure.Timeout -> ServerUrlError.Timeout
+    ServerProbeFailure.Tls -> ServerUrlError.Tls
+    ServerProbeFailure.Cleartext -> ServerUrlError.Cleartext
+    ServerProbeFailure.AccessGateway -> ServerUrlError.AccessGateway
+    ServerProbeFailure.NotLibreChat -> ServerUrlError.NotLibreChat
+    ServerProbeFailure.ServerError -> ServerUrlError.ServerError
+    ServerProbeFailure.RedirectLoop -> ServerUrlError.RedirectLoop
+    ServerProbeFailure.HttpStatus -> error.message?.let(ServerUrlError::Unlocalized) ?: ServerUrlError.Generic
 }
 
 /**
@@ -467,3 +544,11 @@ internal fun hostIsQualifiedDomainName(url: String): Boolean {
     val host = authority.substringBefore(':').trimEnd('.').lowercase()
     return '.' in host && !host.all { it.isDigit() || it == '.' } && !host.endsWith(".local")
 }
+
+private const val KEY_DRAFT = "server_url_draft"
+
+@Serializable
+private data class ServerUrlDraft(val url: String, val headers: List<SavedHeader>, val headersEdited: Boolean)
+
+@Serializable
+private data class SavedHeader(val name: String, val value: String)
