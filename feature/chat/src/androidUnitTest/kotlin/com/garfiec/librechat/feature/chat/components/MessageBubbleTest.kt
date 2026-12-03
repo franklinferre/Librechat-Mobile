@@ -21,7 +21,11 @@ import com.garfiec.librechat.core.model.Message
 import com.garfiec.librechat.core.model.content.MessageContentPart
 import com.garfiec.librechat.core.ui.components.clearFocusOnTap
 import com.garfiec.librechat.core.ui.theme.LibreChatTheme
+import com.garfiec.librechat.feature.chat.resources.Res
+import com.garfiec.librechat.feature.chat.resources.label_thinking
 import com.garfiec.librechat.feature.chat.util.buildActiveMessagePath
+import kotlinx.coroutines.runBlocking
+import org.jetbrains.compose.resources.getString
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -49,7 +53,7 @@ class MessageBubbleTest {
     fun aTapOnAThinkingHeaderDismissesTheKeyboard() {
         focusComposerOver(THREAD_WITH_THINKING)
 
-        composeRule.onNodeWithText("Thinking").performClick()
+        composeRule.onNodeWithText(thinkingHeader()).performClick()
 
         composeRule.onNodeWithTag(COMPOSER).assertIsNotFocused()
     }
@@ -84,6 +88,13 @@ class MessageBubbleTest {
         composeRule.onNodeWithTag(COMPOSER).performClick()
         composeRule.onNodeWithTag(COMPOSER).assertIsFocused()
     }
+
+    /**
+     * The card's title comes from the string resources, so a test that hard-codes "Thinking" only
+     * passes in English: the app renders the device's language ("Raciocínio" in pt-BR). Ask for
+     * the same resource the card uses, so the tap finds the header under any locale.
+     */
+    private fun thinkingHeader(): String = runBlocking { getString(Res.string.label_thinking) }
 
     private companion object {
         const val COMPOSER = "composer"

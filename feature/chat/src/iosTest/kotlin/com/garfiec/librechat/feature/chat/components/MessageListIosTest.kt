@@ -23,7 +23,11 @@ import com.garfiec.librechat.core.model.Message
 import com.garfiec.librechat.core.model.content.MessageContentPart
 import com.garfiec.librechat.core.ui.components.clearFocusOnTap
 import com.garfiec.librechat.core.ui.theme.LibreChatTheme
+import com.garfiec.librechat.feature.chat.resources.Res
+import com.garfiec.librechat.feature.chat.resources.label_thinking
 import com.garfiec.librechat.feature.chat.util.buildActiveMessagePath
+import kotlinx.coroutines.runBlocking
+import org.jetbrains.compose.resources.getString
 import kotlin.test.Test
 
 /** The thread's taps under iOS's own text-selection and gesture handling, which Android's tests don't run. */
@@ -43,10 +47,17 @@ class MessageListIosTest {
     fun aTapOnAThinkingHeaderDismissesTheKeyboard() = runComposeUiTest {
         focusComposerOverThread()
 
-        onNodeWithText("Thinking").performClick()
+        onNodeWithText(thinkingHeader()).performClick()
 
         onNodeWithTag(COMPOSER).assertIsNotFocused()
     }
+
+    /**
+     * The card's title comes from the string resources, so a test that hard-codes "Thinking" only
+     * passes in English: a K/N test resolves them with the simulator's language ("Raciocínio" in
+     * pt-BR). Ask for the same resource the card uses, so the tap finds the header under any locale.
+     */
+    private fun thinkingHeader(): String = runBlocking { getString(Res.string.label_thinking) }
 
     private fun ComposeUiTest.focusComposerOverThread() {
         setContent {
