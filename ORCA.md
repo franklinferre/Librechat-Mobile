@@ -55,7 +55,9 @@ projeto estão no `CLAUDE.md` raiz e nos `CLAUDE.md` de cada módulo — este ar
 - JDK 21: `brew install openjdk@21` → `JAVA_HOME=/opt/homebrew/opt/openjdk@21` (no `~/.zshrc`).
 - Android SDK: `brew install --cask android-commandlinetools` →
   `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools` (platform 37, build-tools 37, emulator).
-- Xcode 27.1 (mesma versão do CI). Atualização do Xcode exige aceitar a licença de novo:
+- Xcode 27.2 local; o CI fixa 27.1 (`xcode-version` nos workflows), que é a versão exigida para
+  publicar. Diferenças de SDK entre local e CI aparecem primeiro no job `ios`/`appstore`.
+  Atualização do Xcode exige aceitar a licença de novo:
   `sudo xcodebuild -license accept && sudo xcodebuild -runFirstLaunch` num terminal de verdade
   (o `!` do Claude não consegue pedir senha).
 - O build phase do Xcode chama `./gradlew`; pelo CLI ele herda o `JAVA_HOME` do shell.
