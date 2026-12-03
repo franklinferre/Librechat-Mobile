@@ -78,7 +78,7 @@ KIT_DIR="design/lideri/kit"
 KIT_LOCK="$KIT_DIR/integridade-sha256.json"
 RES_DIR="core/ui/src/commonMain/composeResources"
 THEME_DIR="core/ui/src/commonMain/kotlin/com/garfiec/librechat/core/ui/theme"
-APPEARANCE_KT="feature/settings/src/commonMain/kotlin/com/garfiec/librechat/feature/settings/screen/AppearanceSettingsScreen.kt"
+APPEARANCE_KT="feature/settings/ui/src/commonMain/kotlin/com/garfiec/librechat/feature/settings/screen/AppearanceSettingsScreenContent.kt"
 ICON_BG="app/src/main/res/values/ic_launcher_background.xml"
 ICON_BG_DEBUG="app/src/debug/res/values/ic_launcher_background.xml"
 IOS_ICON="iosApp/iosApp/Assets.xcassets/AppIcon.appiconset/Icon-iOS-Default-1024@1x.png"
@@ -167,9 +167,9 @@ for r in poppins_ raleway_; do
 done
 
 # Logo is on the screens that show the brand.
-for scr in feature/auth/src/commonMain/kotlin/com/garfiec/librechat/feature/auth/screen/LoginScreen.kt \
-           feature/auth/src/commonMain/kotlin/com/garfiec/librechat/feature/auth/screen/ServerUrlScreen.kt \
-           feature/settings/src/commonMain/kotlin/com/garfiec/librechat/feature/settings/screen/AboutSettingsPage.kt; do
+for scr in feature/auth/ui/src/commonMain/kotlin/com/garfiec/librechat/feature/auth/screen/LoginContent.kt \
+           feature/auth/ui/src/commonMain/kotlin/com/garfiec/librechat/feature/auth/screen/ServerUrlContent.kt \
+           feature/settings/ui/src/commonMain/kotlin/com/garfiec/librechat/feature/settings/screen/AboutSettingsPageContent.kt; do
   has "$scr" 'LideriLogo(' || fail "LideriLogo( missing ($scr)"
 done
 

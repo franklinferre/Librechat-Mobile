@@ -3,10 +3,10 @@ package com.garfiec.librechat.feature.chat.viewmodel.delegate
 import co.touchlab.kermit.Logger
 import com.garfiec.librechat.core.common.ToolConstants
 import com.garfiec.librechat.core.data.datastore.SettingsDataStore
-import com.garfiec.librechat.core.data.datastore.UploadRoutingMode
 import com.garfiec.librechat.core.model.FileObject
 import com.garfiec.librechat.core.model.FileReference
 import com.garfiec.librechat.core.model.media.resolveFileReferenceUrl
+import com.garfiec.librechat.core.model.preferences.UploadRoutingMode
 import com.garfiec.librechat.core.model.response.UploadRoute
 import com.garfiec.librechat.feature.chat.components.AttachedFile
 import com.garfiec.librechat.feature.chat.util.isImageType
@@ -345,10 +345,9 @@ class UploadIntakeDelegate(
         if (files.isEmpty()) return
         // Attach every pick — the server keeps a heightless image as a plain file record, and an
         // agent may route it to a tool — but warn about images the vision encoder will skip so a
-        // picked image doesn't silently do nothing on a vision model (issue #252). Yield to any
-        // real error already showing so the heads-up can't clobber a more important notice.
+        // picked image doesn't silently do nothing on a vision model (issue #252).
         val unreadable = visionUnreadableImageNames(files)
-        if (unreadable.isNotEmpty() && handle.state.error == null) {
+        if (unreadable.isNotEmpty()) {
             handle.setError(unreadableImageWarning(unreadable))
         }
         val baseUrl = serverUrl()

@@ -1,5 +1,6 @@
 package com.garfiec.librechat
 
+import androidx.lifecycle.SavedStateHandle
 import com.garfiec.librechat.core.common.brand.ServerLock
 import com.garfiec.librechat.core.common.identity.deriveServerId
 import com.garfiec.librechat.core.data.datastore.AccountRoster
@@ -107,6 +108,7 @@ class ServerHeaderEditorContractTest {
                 accountSwitcher = accountSwitcher,
                 serverLock = ServerLock(null),
                 accountRoster = mockk<AccountRoster> { every { entriesFlow() } returns flowOf(emptyList()) },
+                savedStateHandle = SavedStateHandle(),
                 addAccount = true,
             )
             advanceUntilIdle()

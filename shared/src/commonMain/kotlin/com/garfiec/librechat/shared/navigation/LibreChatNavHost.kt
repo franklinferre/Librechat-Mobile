@@ -49,6 +49,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -69,6 +70,7 @@ import com.garfiec.librechat.core.data.datastore.DateTimePrefsStore
 import com.garfiec.librechat.core.logging.Diag
 import com.garfiec.librechat.core.notifications.ReplySnackbars
 import com.garfiec.librechat.core.ui.components.AdaptiveAlertDialog
+import com.garfiec.librechat.core.ui.components.AdaptiveDialog
 import com.garfiec.librechat.core.ui.components.AdaptiveSnackbarHost
 import com.garfiec.librechat.core.ui.components.AdaptiveTextButton
 import com.garfiec.librechat.core.ui.components.BackClaims
@@ -84,6 +86,7 @@ import com.garfiec.librechat.core.ui.components.windowUsesSidebarLayout
 import com.garfiec.librechat.core.ui.datetime.ProvideDateTimeFormat
 import com.garfiec.librechat.core.ui.glass.GlassBackdrop
 import com.garfiec.librechat.core.ui.glass.GlassSheetHost
+import com.garfiec.librechat.core.ui.glass.GlassSidebarPanel
 import com.garfiec.librechat.core.ui.glass.GlassStyle
 import com.garfiec.librechat.core.ui.glass.glassBackdropSource
 import com.garfiec.librechat.core.ui.glass.rememberGlassBackdrop
@@ -96,11 +99,14 @@ import com.garfiec.librechat.feature.auth.navigation.SignInEscape
 import com.garfiec.librechat.feature.auth.navigation.Terms
 import com.garfiec.librechat.feature.auth.navigation.authEntries
 import com.garfiec.librechat.feature.auth.navigation.isAddAccountFlowRoute
+import com.garfiec.librechat.feature.auth.navigation.signUpEntries
+import com.garfiec.librechat.feature.auth.screen.GatePageSignInOverlay
+import com.garfiec.librechat.feature.chat.components.LocalChatContentRenderers
+import com.garfiec.librechat.feature.chat.components.rememberPlatformChatContentRenderers
 import com.garfiec.librechat.feature.chat.navigation.Chat
 import com.garfiec.librechat.feature.chat.navigation.NewChat
 import com.garfiec.librechat.feature.chat.navigation.chatEntries
 import com.garfiec.librechat.feature.chat.navigation.handoffKey
-import com.garfiec.librechat.feature.chat.navigation.isPlainLanding
 import com.garfiec.librechat.feature.chat.viewmodel.ChatNoticeHandoff
 import com.garfiec.librechat.feature.chat.viewmodel.PromptInsertionHandoff
 import com.garfiec.librechat.feature.chat.viewmodel.ServerFileSelectionHandoff
@@ -126,6 +132,8 @@ import com.garfiec.librechat.feature.skills.navigation.skillsEntries
 import com.garfiec.librechat.shared.resources.Res
 import com.garfiec.librechat.shared.resources.dismiss
 import com.garfiec.librechat.shared.resources.dont_warn_again
+import com.garfiec.librechat.shared.resources.gate_sign_in_expired_action
+import com.garfiec.librechat.shared.resources.gate_sign_in_expired_message
 import com.garfiec.librechat.shared.resources.session_banned_message
 import com.garfiec.librechat.shared.resources.session_banned_message_named
 import com.garfiec.librechat.shared.resources.session_banned_title
@@ -386,6 +394,7 @@ fun LibreChatNavHost(
             LocalUriHandler provides sharedLinkUriHandler,
             LocalExternalUriHandler provides platformUriHandler,
             LocalOpenSharedChat provides openSharedChat,
+            LocalChatContentRenderers provides rememberPlatformChatContentRenderers(),
         ) {
             // Date/time format + the app-wide relative-time ticker. Inside AppLocale, which is where
             // the language override reaches the configuration the format resolves its locale from.
@@ -425,6 +434,23 @@ fun LibreChatNavHost(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .windowInsetsPadding(WindowInsets.safeDrawing),
+                        )
+                    }
+                }
+            }
+
+            val gatePage by navHostViewModel.gateSession.pageRequest.collectAsStateWithLifecycle()
+            gatePage?.let { request ->
+                AdaptiveDialog(
+                    onDismissRequest = navHostViewModel.gateSession::dismissPage,
+                    properties = DialogProperties(usePlatformDefaultWidth = false),
+                ) {
+                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                        GatePageSignInOverlay(
+                            portalUrl = request.portalUrl,
+                            serverUrl = request.serverUrl,
+                            onSignInComplete = navHostViewModel.gateSession::onPageSignedIn,
+                            onClose = navHostViewModel.gateSession::dismissPage,
                         )
                     }
                 }
@@ -569,6 +595,7 @@ fun PhoneLayout(
     val isLoggedIn by navHostViewModel.isLoggedIn.collectAsStateWithLifecycle()
     val banner by navHostViewModel.banner.collectAsStateWithLifecycle()
     val sessionRenewalBlocked by navHostViewModel.sessionRenewalBlocked.collectAsStateWithLifecycle()
+    val gateSignInRequired by navHostViewModel.gateSession.signInRequired.collectAsStateWithLifecycle()
 
     val glass = rememberGlassStyle()
     val drawerBackdrop = rememberGlassBackdrop()
@@ -622,10 +649,7 @@ fun PhoneLayout(
                         isOpen = drawerOpen,
                         onNewChat = {
                             scope.launch { drawerState.close() }
-                            // A project's landing is not the plain one, so New chat still leaves it.
-                            if ((navigator.currentRoute as? NewChat)?.isPlainLanding != true) {
-                                navigator.navigateToTopLevel(NewChat())
-                            }
+                            navigator.navigateToNewChat()
                         },
                         onConversationClick = { conversationId ->
                             scope.launch { drawerState.close() }
@@ -699,9 +723,12 @@ fun PhoneLayout(
                 .glassBackdropSource(drawerBackdrop?.takeIf { drawerShowing }),
         ) {
             if (!navigator.isInAuthFlow) {
+                val gateHost = gateSignInRequired
                 SessionRenewalBlockedBanner(
-                    visible = sessionRenewalBlocked,
-                    onSignInAgain = navHostViewModel::signInAgain,
+                    visible = sessionRenewalBlocked || gateHost != null,
+                    onSignInAgain = if (gateHost != null) navHostViewModel.gateSession::signIn else navHostViewModel::signInAgain,
+                    message = gateHost?.let { stringResource(Res.string.gate_sign_in_expired_message, it) },
+                    actionLabel = gateHost?.let { stringResource(Res.string.gate_sign_in_expired_action) },
                 )
                 BannerDisplay(
                     banner = banner,
@@ -836,23 +863,24 @@ fun MainNavDisplay(
             rememberPredictiveBackCardDecorator(navigator.backStack),
         ),
         entryProvider = entryProvider {
+            val onAuthComplete: () -> Unit = {
+                navHostViewModel.onAuthComplete()
+                // accountTransitions() doesn't fire on login-from-logged-out, so the drawer's
+                // conversation list is refreshed explicitly here (the other half — banners,
+                // version — rides onAuthComplete above). Conversations-only: the login session
+                // tasks already refreshed tags, so this must not re-fetch them (double-fetch).
+                drawerViewModel.refreshConversationsAfterLogin()
+                // An add-account completion lands here over a stack whose landing belongs to the
+                // previous account; scoping it to the now-active one discards that ViewModel.
+                navigator.navigateToChat(
+                    accountScope = (navHostViewModel.accountState.value as? AccountState.Resolved)?.id?.value,
+                )
+            }
             authEntries(
                 onNavigate = { navigator.navigate(it) },
                 onBack = { navigator.goBack() },
                 onReplace = { route, replacement -> navigator.replace(route, replacement) },
-                onAuthComplete = {
-                    navHostViewModel.onAuthComplete()
-                    // accountTransitions() doesn't fire on login-from-logged-out, so the drawer's
-                    // conversation list is refreshed explicitly here (the other half — banners,
-                    // version — rides onAuthComplete above). Conversations-only: the login session
-                    // tasks already refreshed tags, so this must not re-fetch them (double-fetch).
-                    drawerViewModel.refreshConversationsAfterLogin()
-                    // An add-account completion lands here over a stack whose landing belongs to the
-                    // previous account; scoping it to the now-active one discards that ViewModel.
-                    navigator.navigateToChat(
-                        accountScope = (navHostViewModel.accountState.value as? AccountState.Resolved)?.id?.value,
-                    )
-                },
+                onAuthComplete = onAuthComplete,
                 onTermsAccepted = {
                     navHostViewModel.termsRequirement.clear()
                     navigator.remove(Terms)
@@ -862,6 +890,11 @@ fun MainNavDisplay(
                 termsDeclining = navHostViewModel.termsRequirement.declining,
                 signInEscape = signInEscape,
             )
+            signUpEntries(
+                onReplace = { route, replacement -> navigator.replace(route, replacement) },
+                onBack = { navigator.goBack() },
+                onAuthComplete = onAuthComplete,
+            )
             chatEntries(
                 onNavigate = { navigator.navigate(it) },
                 onBack = { navigator.goBack() },
@@ -869,7 +902,11 @@ fun MainNavDisplay(
                 onNavigateToChat = { conversationId, isTemporary ->
                     navigator.navigateToChat(conversationId, isTemporary)
                 },
+                onLandingStartedChat = { conversationId, isTemporary ->
+                    navigator.navigateToStartedChat(conversationId, isTemporary)
+                },
                 onOpenDrawer = onMenuClick,
+                onNewChat = navigator::navigateToNewChat,
                 onNavigateToProviderKeys = { endpointName ->
                     // From chat: a save there returns to the chat.
                     navigator.navigateToProviderKeys(endpointName, returnAfterSave = true)
@@ -951,6 +988,7 @@ fun MainNavDisplay(
                 // auth. Forcing navigateToAuth() here would wrongly leave the auth screen up after a
                 // successor was promoted.
                 onLogout = { navHostViewModel.logout() },
+                onSignInAgain = navHostViewModel::signInAgain,
                 onNavigateToArchive = { navigator.navigate(ArchivedConversations) },
                 onOpenConversation = { navigator.navigateToChat(it) },
                 onProviderKeyReturn = { message ->

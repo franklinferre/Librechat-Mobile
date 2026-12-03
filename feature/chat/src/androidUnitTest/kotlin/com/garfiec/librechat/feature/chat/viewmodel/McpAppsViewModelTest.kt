@@ -1,7 +1,6 @@
 package com.garfiec.librechat.feature.chat.viewmodel
 
 import com.garfiec.librechat.core.common.AppInfo
-import com.garfiec.librechat.core.data.datastore.McpAppLocationConsent
 import com.garfiec.librechat.core.data.datastore.McpAppLocationConsentStore
 import com.garfiec.librechat.core.data.repository.ConfigRepository
 import com.garfiec.librechat.core.data.repository.McpAppFailure
@@ -11,8 +10,11 @@ import com.garfiec.librechat.core.model.Attachment
 import com.garfiec.librechat.core.model.config.StartupConfig
 import com.garfiec.librechat.core.model.mcp.McpAppsPolicy
 import com.garfiec.librechat.core.model.mcp.selectToolCallUiResources
+import com.garfiec.librechat.core.model.preferences.McpAppLocationConsent
+import com.garfiec.librechat.feature.chat.components.mcpapp.McpAppNotice
 import com.google.common.truth.Truth.assertThat
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
@@ -121,6 +123,26 @@ class McpAppsViewModelTest {
         assertThat(next.id).isNotEqualTo(first.id)
         // Still the one in the panel.
         assertThat(vm.state.value.panelId).isEqualTo(next.id)
+    }
+
+    @Test
+    fun `retry while Apps are off says so and closes the app without asking the server`() = runTest {
+        config.value = enabledConfig()
+        val vm = viewModel()
+        val events = mutableListOf<McpAppEvent>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+        vm.open(occurrence)
+        val id = vm.state.value.sessions.single().id
+        vm.expand(id)
+        config.value = StartupConfig()
+        assertThat(vm.policy.value).isEqualTo(McpAppsPolicy.DISABLED)
+
+        vm.retry(id)
+
+        assertThat(vm.state.value.sessions).isEmpty()
+        assertThat(vm.state.value.panelId).isNull()
+        assertThat(events).containsExactly(McpAppEvent.Notice(McpAppNotice.APPS_DISABLED, "weather"))
+        coVerify(exactly = 1) { repository.validate(any(), any()) }
     }
 
     @Test

@@ -17,7 +17,9 @@ import com.garfiec.librechat.core.model.StreamEvent
 import com.garfiec.librechat.core.model.error.StreamErrorType
 import com.garfiec.librechat.core.model.error.parseUserKeyError
 import com.garfiec.librechat.core.model.response.ChatStatusResponse
+import com.garfiec.librechat.core.model.response.StatusResumeUserMessage
 import com.garfiec.librechat.core.network.api.chatRefusalText
+import com.garfiec.librechat.feature.chat.components.AttachedFile
 import com.garfiec.librechat.feature.chat.util.AttachedRun
 import com.garfiec.librechat.feature.chat.util.applyAbortContract
 import com.garfiec.librechat.feature.chat.util.buildActiveMessagePath
@@ -31,6 +33,7 @@ import com.garfiec.librechat.feature.chat.viewmodel.MessagesState
 import com.garfiec.librechat.feature.chat.viewmodel.QueuedMessage
 import com.garfiec.librechat.feature.chat.viewmodel.StreamingHandle
 import com.garfiec.librechat.feature.chat.viewmodel.contentFilterNotice
+import com.garfiec.librechat.feature.chat.viewmodel.isServerCopyOf
 import com.garfiec.librechat.feature.chat.viewmodel.refusalErrorMarker
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -65,7 +68,7 @@ class StreamingManagerDelegate(
     private val scope get() = handle.scope
 
     private var streamJob: Job? = null
-    private val buffer = StreamTextBuffer(handle)
+    private val buffer = StreamTextBuffer(handle, flushAlso = { comparisonDelegate.flushText() })
     private var wasStreaming = false
 
     private val networkRecovery = NetworkRecoveryTrigger(connectivityObserver, handle.scope, ::attemptNetworkRecovery)
@@ -252,10 +255,14 @@ class StreamingManagerDelegate(
      * The id a queued turn may anchor to when [messageId] is the visible branch tail, or null
      * when the server's id for it is not known yet. The tail of a run this client started is
      * the optimistic user message, an id the server never stored: a queued turn anchored there is
-     * dead-lettered `PARENT_NOT_FOUND` when the run ends instead of being sent.
+     * dead-lettered `PARENT_NOT_FOUND` when the run ends instead of being sent. A seed handed off
+     * from the landing is such a message too; its server id is the attached run's request id.
      */
-    fun queueAnchorFor(messageId: String): String? =
-        if (messageId in serverUserMessageIds) serverUserMessageIds[messageId] else messageId
+    fun queueAnchorFor(messageId: String): String? {
+        if (messageId in serverUserMessageIds) return serverUserMessageIds[messageId]
+        val content = handle.state.content
+        return if (messageId == content.pendingResumeUserMessage?.messageId) content.attachedRun?.requestId else messageId
+    }
 
     /**
      * Whether this turn reached the server's `created` milestone. Below that line nothing is
@@ -450,8 +457,9 @@ class StreamingManagerDelegate(
             is StreamEvent.ContentDelta -> buffer.appendText(event.chunk)
             is StreamEvent.ThinkingDelta -> buffer.appendThinking(event.chunk)
             is StreamEvent.Final -> {
-                // Claim-on-read: the server dropped its copy writing this frame. Claimed here,
-                // outside handleFinal, so none of its early returns can skip it.
+                // Reclaimed here, outside handleFinal, so none of its early returns can skip it.
+                // Promoted steers first: the server runs those, so no re-home may touch them.
+                steeringDelegate.adoptPromoted(event.promotedSteers)
                 if (event.aborted) {
                     steeringDelegate.reclaimAborted(event.pendingSteers)
                 } else {
@@ -484,11 +492,6 @@ class StreamingManagerDelegate(
                 buffer.flush()
             }
             is StreamEvent.Step -> { /* no-op */ }
-            is StreamEvent.ContextSummary -> {
-                // Server compacted earlier turns into a summary. The compacted text is
-                // persisted to the final message as a SUMMARY content part and rendered
-                // there; nothing extra to do during streaming.
-            }
             is StreamEvent.PendingActionRequested -> {
                 // The run stopped and is waiting on the user. Deliberately no state change to
                 // isStreaming: the stream is still open and still ours, so tearing down here
@@ -521,6 +524,8 @@ class StreamingManagerDelegate(
             is StreamEvent.ContextUsageUpdate,
             is StreamEvent.TokenUsageUpdate,
             is StreamEvent.UsageBackfill,
+            is StreamEvent.SummaryDelta,
+            is StreamEvent.ContextSummary,
             -> liveReply.apply(event)
         }
     }
@@ -536,16 +541,18 @@ class StreamingManagerDelegate(
         // Read before the id lands: a forced-temporary new chat is temporary only while it has no
         // id (ChatUiState.isTemporaryChat), so the flag is latched into the slice here.
         val temporary = handle.state.isTemporaryChat
-        val privateTurnId = currentTurnOptimisticUserMessageId.takeIf { event.privacyRevision != null }
+        val marksTurn = event.privacyRevision != null || event.manualSkills != null || event.alwaysAppliedSkills != null
+        val createdTurnId = currentTurnOptimisticUserMessageId.takeIf { marksTurn }
         handle.update {
             conversation = conversation.copy(conversationId = event.conversationId, isTemporaryChat = temporary)
             if (content.retryInfo != null) {
                 content = content.copy(retryInfo = null)
             }
-            // The live turn says its private details were hidden from the model. In memory only,
-            // node for node: no Room write, no path rebuild, so the streaming anchor stands.
-            if (privateTurnId != null) {
-                content = content.withPrivacyRevision(privateTurnId, event.privacyRevision)
+            // What the server resolved for the live turn: its private details hidden from the model,
+            // the skills it applied. In memory only, node for node: no Room write, no path rebuild,
+            // so the streaming anchor stands.
+            if (createdTurnId != null) {
+                content = content.withCreatedTurn(createdTurnId, event)
             }
         }
         // The conversation now has an id to key the resume pin by. A brand-new chat had none at
@@ -573,13 +580,14 @@ class StreamingManagerDelegate(
         liveReply.onStreamEnded(rawEvent.resolvedResponseMessage()?.attachments.orEmpty())
         // Early abort: the Stop landed before the server's `created` milestone, so NOTHING was
         // persisted — not even the user message. Un-send the turn (remove the optimistic bubble,
-        // hand its text back to the composer) instead of finalizing: any bubble kept here would
+        // hand its text back to the composer, or a drained queue item back to the queue head)
+        // instead of finalizing: any bubble kept here would
         // be silently dropped by the next sync. Mirrors the web client's early-abort handling.
         // No completionDelegate.onFinal — there is no conversation save, cache, title, or TTS
         // for a turn that never existed.
         if (aborted && rawEvent.earlyAbort) {
             liveReply.onFinal(responseId = null)
-            host.unsendTurn(currentTurnOptimisticUserMessageId)
+            host.unsendTurn(currentTurnOptimisticUserMessageId, currentTurnSpec?.attachments.orEmpty())
             endStream(StreamEndReason.Finalized(aborted = true))
             return
         }
@@ -601,8 +609,8 @@ class StreamingManagerDelegate(
             handle.update { conversation = conversation.copy(conversationId = conversationId) }
         }
         if (isComparison) {
-            // Comparison reconciles via background reload (no in-memory finalize to fold the
-            // streaming-clear into), so clear the single-stream UI fields now.
+            // Comparison panes draw the lanes' text, which onFinal freezes, so the single-stream
+            // fields are cleared here rather than folded into finalizeChatDisplay.
             handle.update { content = content.resetLiveReply(isStreaming = false) }
             comparisonDelegate.onFinal(event.responseMessage ?: event.message)
         }
@@ -722,14 +730,12 @@ class StreamingManagerDelegate(
      * un-send — decides where its text goes.
      *
      * Past `created`, probably. Before it, only a refusal on an existing conversation: denyRequest
-     * saves the user message and the error reply whenever the request named a conversation and a
-     * real parent, so the thread keeps the refused message under its error, as the web does,
-     * instead of the text landing in the composer as well. Not a temporary chat: those never
-     * reload, so nothing would replace the un-sent bubble.
+     * saves the user message and the error reply (a temporary chat's flagged temporary) whenever
+     * the request named a conversation and a real parent, so the thread keeps the refused message
+     * under its error, as the web does, instead of the text landing in the composer as well.
      */
     private fun isTurnProbablySaved(reason: StreamEndReason.StreamError): Boolean =
-        currentTurnCreated ||
-            (reason.refusedByServer && handle.state.conversationId != null && !handle.state.isTemporaryChat)
+        currentTurnCreated || (reason.refusedByServer && handle.state.conversationId != null)
 
     /**
      * The stream-termination chokepoint for every *event-driven* end — clean or aborted Final,
@@ -750,7 +756,9 @@ class StreamingManagerDelegate(
         abortWatchdogJob = null
         abortRequested = false
         // The run is over: its spec must not be re-pinned onto a later reconnect that finds some
-        // other run (started elsewhere) still active on this conversation.
+        // other run (started elsewhere) still active on this conversation. Its files were cleared
+        // from the composer at send, so an un-send below hands back this copy.
+        val turnFiles = currentTurnSpec?.attachments.orEmpty()
         currentTurnSpec = null
         currentTurnManualSkills = null
         // Whatever ended the run usually made any human-review pause unresolvable (the job is
@@ -814,14 +822,15 @@ class StreamingManagerDelegate(
                 val unsavedTurn = currentTurnOptimisticUserMessageId
                     ?.takeIf { probablySaved && !reason.isNetwork }
                     ?.let { id -> handle.state.messages.firstOrNull { it.messageId == id } }
-                // Any other turn is un-sent and its text handed back to the composer, exactly as an
-                // early abort does, rather than stranded: the optimistic bubble is invisible on a
+                // Any other turn is un-sent and its text handed back to the composer (a drained queue
+                // item goes back to the queue head instead), exactly as an early abort does, rather
+                // than stranded: the optimistic bubble is invisible on a
                 // new chat anyway (screenState stays LANDING until `created`) and on an existing
                 // conversation the reload below rebuilds the path without it. Either way the user's
                 // typed text simply disappeared, with nothing to retry from. Null id means the turn
                 // re-submitted a persisted message (regenerate / continue / edit-AI) — never remove
                 // those.
-                currentTurnOptimisticUserMessageId?.takeUnless { probablySaved }?.let(host::unsendTurn)
+                host.unsendUnlessSaved(currentTurnOptimisticUserMessageId, probablySaved, turnFiles)
                 // Preserve partial content so users can read/copy what was received.
                 handle.update {
                     content = content.resetLiveReply(false, buffer.currentText, buffer.currentThinking)
@@ -831,7 +840,8 @@ class StreamingManagerDelegate(
                     // Without this the payload itself is what reaches the user — a raw
                     // `{"type":"resource_recovery_required", …}` where a sentence telling them to
                     // reattach their files belongs.
-                    error = if (keyError != null) null else StreamErrorType.markerOrText(reason.message)
+                    // A key error shows inline instead; writing null here would clear every queued notice.
+                    if (keyError == null) error = StreamErrorType.markerOrText(reason.message)
                 }
                 comparisonDelegate.endStreaming()
                 // Don't auto-drain into a failed turn — hold the queue for the user.
@@ -840,7 +850,7 @@ class StreamingManagerDelegate(
                 // If the server already created a conversation, fetch whatever it persisted.
                 handle.state.conversationId?.let { conversationId ->
                     if (unsavedTurn != null) {
-                        host.reloadRestoringUnsaved(conversationId, unsavedTurn)
+                        host.reloadRestoringUnsaved(conversationId, unsavedTurn, turnFiles)
                     } else {
                         host.reloadConversation(conversationId)
                     }
@@ -1282,26 +1292,61 @@ class StreamingManagerDelegate(
  * Streaming a run this screen attached to, without the saved copy of its reply (see
  * [MessagesState.attachedRun]). The path is rebuilt only when that changes it: otherwise the one on
  * screen stands, which may be truncated at a turn this screen sent.
+ *
+ * A request this screen holds no copy of (a queued turn the server ran itself) is seeded as
+ * [MessagesState.pendingResumeUserMessage] until the server's row lands: nothing reloads the
+ * conversation while its reply streams.
  */
 internal fun MessagesState.attachedTo(status: ChatStatusResponse): MessagesState {
     val run = AttachedRun(
         requestId = status.resumeState?.userMessage?.messageId?.takeIf { it.isNotBlank() },
         responseId = status.resumeState?.responseMessageId?.takeIf { it.isNotBlank() },
     )
+    val unseenRequest = status.resumeState?.userMessage?.toMessage()?.takeIf { request ->
+        messages.none { it.messageId == request.messageId || request.isServerCopyOf(it) }
+    }
+    val tree = unseenRequest?.let { messages + it } ?: messages
     return copy(
         isStreaming = true,
         attachedRun = run,
-        displayMessages = if (run.changesPath(messages, activeBranches)) {
-            run.displayPath(messages, activeBranches)
+        messages = tree,
+        pendingResumeUserMessage = unseenRequest ?: pendingResumeUserMessage,
+        displayMessages = if (run.changesPath(tree, activeBranches)) {
+            run.displayPath(tree, activeBranches)
         } else {
             displayMessages
         },
     )
 }
 
+private fun StreamingHost.unsendUnlessSaved(optimisticId: String?, probablySaved: Boolean, files: List<AttachedFile>) {
+    optimisticId?.takeUnless { probablySaved }?.let { unsendTurn(it, files) }
+}
+
+private fun StatusResumeUserMessage.toMessage(): Message? {
+    val id = messageId?.takeIf { it.isNotBlank() } ?: return null
+    return Message(
+        messageId = id,
+        conversationId = conversationId ?: return null,
+        parentMessageId = parentMessageId,
+        text = text ?: return null,
+        isCreatedByUser = true,
+        sender = "User",
+        privacyRevision = privacyRevision,
+    )
+}
+
 /** [messageId] marked redacted at [revision], in both the tree and the displayed path. */
-private fun MessagesState.withPrivacyRevision(messageId: String, revision: String?): MessagesState {
-    fun Message.marked() = if (this.messageId == messageId) copy(privacyRevision = revision) else this
+private fun MessagesState.withCreatedTurn(messageId: String, created: StreamEvent.Created): MessagesState {
+    fun Message.marked() = if (this.messageId == messageId) {
+        copy(
+            privacyRevision = created.privacyRevision ?: privacyRevision,
+            manualSkills = created.manualSkills ?: manualSkills,
+            alwaysAppliedSkills = created.alwaysAppliedSkills ?: alwaysAppliedSkills,
+        )
+    } else {
+        this
+    }
     return copy(
         messages = messages.map { it.marked() },
         displayMessages = displayMessages.map { node ->

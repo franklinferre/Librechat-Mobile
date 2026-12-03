@@ -9,13 +9,7 @@ import com.garfiec.librechat.core.common.identity.AccountState
 import com.garfiec.librechat.core.common.identity.ActiveAccountProvider
 import com.garfiec.librechat.core.common.identity.InMemoryActiveAccountProvider
 import com.garfiec.librechat.core.common.result.Result
-import com.garfiec.librechat.core.data.datastore.ChatFontSize
-import com.garfiec.librechat.core.data.datastore.ChatHeaderAlignment
-import com.garfiec.librechat.core.data.datastore.ChatHeaderContent
-import com.garfiec.librechat.core.data.datastore.ContextBarPlacement
-import com.garfiec.librechat.core.data.datastore.DuringRunAction
 import com.garfiec.librechat.core.data.datastore.LastUsedSelection
-import com.garfiec.librechat.core.data.datastore.StarredModelsDisplay
 import com.garfiec.librechat.core.data.repository.CodeDecisionMove
 import com.garfiec.librechat.core.data.repository.CodeEnvironmentRepository
 import com.garfiec.librechat.core.data.repository.SavedCodeDecision
@@ -35,6 +29,12 @@ import com.garfiec.librechat.core.model.code.StatefulCodeSessionsConfig
 import com.garfiec.librechat.core.model.config.ModelSpec
 import com.garfiec.librechat.core.model.config.ModelSpecs
 import com.garfiec.librechat.core.model.config.StartupConfig
+import com.garfiec.librechat.core.model.preferences.ChatFontSize
+import com.garfiec.librechat.core.model.preferences.ChatHeaderAlignment
+import com.garfiec.librechat.core.model.preferences.ChatHeaderContent
+import com.garfiec.librechat.core.model.preferences.ContextBarPlacement
+import com.garfiec.librechat.core.model.preferences.DuringRunAction
+import com.garfiec.librechat.core.model.preferences.StarredModelsDisplay
 import com.garfiec.librechat.core.model.queuedturn.AgentQueuedTurnReceipt
 import com.garfiec.librechat.core.model.queuedturn.EnqueueQueuedTurnRequest
 import com.garfiec.librechat.core.model.queuedturn.QUEUED_TURN_RECONCILIATION_MS
@@ -44,6 +44,8 @@ import com.garfiec.librechat.core.model.queuedturn.QueuedTurnOutcome
 import com.garfiec.librechat.core.model.queuedturn.QueuedTurnStatus
 import com.garfiec.librechat.core.model.response.ChatAbortResponse
 import com.garfiec.librechat.core.model.response.ChatStatusResponse
+import com.garfiec.librechat.core.model.response.StatusResumeState
+import com.garfiec.librechat.core.model.response.StatusResumeUserMessage
 import com.garfiec.librechat.core.model.response.SteerResponse
 import com.garfiec.librechat.feature.chat.util.DraftItem
 import com.garfiec.librechat.feature.chat.util.restore
@@ -560,11 +562,30 @@ class ChatViewModelQueuedTurnTest {
 
         // Dropping it locally here is how the server runs a turn nothing on screen knows about.
         assertThat(vm.uiState.value.messageQueue).hasSize(1)
+        // Nothing the server confirmed holding, so the refusal doesn't say "from the server".
+        assertThat(vm.uiState.value.error).isEqualTo(ChatNotice.QUEUE_WITHDRAW_UNCONFIRMED.marker())
 
         enqueueGate.complete(Unit)
         runCurrent()
         assertThat(vm.uiState.value.messageQueue.single().server?.status)
             .isEqualTo(QueuedTurnServerState.Status.Queued)
+    }
+
+    @Test
+    fun `a refused withdraw of a row the server holds says it was the server`() = queuedTurnTest { vm ->
+        vm.onInputChanged(TEXT)
+        vm.queueMessage()
+        runCurrent()
+        val row = vm.uiState.value.messageQueue.single()
+        assertThat(row.server?.id).isNotNull()
+        coEvery { queuedTurnRepository.cancel(any()) } returns
+            QueuedTurnOutcome.Indeterminate(statusCode = 503, code = null, message = "unavailable")
+
+        vm.cancelQueued(row.localId)
+        runCurrent()
+
+        assertThat(vm.uiState.value.error).isEqualTo(ChatNotice.QUEUE_WITHDRAW_REFUSED.marker())
+        assertThat(vm.uiState.value.messageQueue).hasSize(1)
     }
 
     @Test
@@ -676,6 +697,41 @@ class ChatViewModelQueuedTurnTest {
         assertThat(request.captured.parentMessageId).isEqualTo("server-user-1")
         assertThat(request.captured.parentMessageId).isNotEqualTo(optimisticId)
     }
+
+    /**
+     * A new chat's first turn reaches this ViewModel as the landing's optimistic seed, which stays
+     * the tail until the server saves the user row under an id of its own.
+     */
+    @Test
+    fun `a follow-up queued during a handed-off new chat's first reply anchors to the server's user message`() =
+        queuedTurnTest(
+            arrange = {
+                every { fixture.messageRepository.observeMessages(CONVERSATION_ID) } returns flowOf(emptyList())
+                coEvery { chatRepository.checkStreamStatus(eq(CONVERSATION_ID), any()) } returns
+                    ChatStatusResponse(
+                        active = true,
+                        createdAt = EPOCH,
+                        resumeState = StatusResumeState(
+                            userMessage = StatusResumeUserMessage(
+                                messageId = "server-user-1",
+                                conversationId = CONVERSATION_ID,
+                                text = "the turn in flight",
+                            ),
+                        ),
+                    )
+            },
+        ) { vm ->
+            assertThat(vm.uiState.value.isStreaming).isTrue()
+            assertThat(vm.uiState.value.displayMessages.last().message.messageId).isEqualTo(USER_MESSAGE_ID)
+
+            vm.onInputChanged(TEXT)
+            vm.queueMessage()
+            runCurrent()
+
+            val request = slot<EnqueueQueuedTurnRequest>()
+            coVerify(exactly = 1) { queuedTurnRepository.enqueue(capture(request)) }
+            assertThat(request.captured.parentMessageId).isEqualTo("server-user-1")
+        }
 
     /** A server without queued turns: every follow-up stays in the local queue. */
     private fun localQueueOnly() {
@@ -806,6 +862,30 @@ class ChatViewModelQueuedTurnTest {
         assertThat(vm.uiState.value.error).isEqualTo(ChatNotice.QUEUE_RESTORED_TO_COMPOSER.marker())
         coVerify { fixture.draftRepository.deleteDraft("queued:$CONVERSATION_ID") }
         coVerify { fixture.draftRepository.saveDraft(CONVERSATION_ID, "half-typed\n\nlost follow-up") }
+    }
+
+    /** Reopened offline: the agents fetch fails too, and both notices reach the user in turn. */
+    @Test
+    fun `a notice restored after process death survives a failed agents load`() = queuedTurnTest(
+        arrange = {
+            localQueueOnly()
+            // The relaxed gate denies AGENTS.USE, which skips the fetch this test needs to fail.
+            coEvery { fixture.permissionGate.awaitRole() } returns null
+            coEvery { fixture.agentRepository.getAgents(any()) } returns Result.Error(RuntimeException("offline"))
+            coEvery { fixture.draftRepository.awaitDraft("queued:$CONVERSATION_ID") } returns "lost follow-up"
+        },
+    ) { vm ->
+        val seen = mutableListOf<String>()
+        repeat(10) {
+            val notice = vm.uiState.value.error ?: return@repeat
+            seen += notice
+            vm.dismissError()
+            runCurrent()
+        }
+        assertThat(seen).containsAtLeast(
+            ChatNotice.QUEUE_RESTORED_TO_COMPOSER.marker(),
+            "Could not load available agents",
+        )
     }
 
     /** Opening the edit touches nothing on the server: the row stays queued there and here. */
@@ -1515,7 +1595,7 @@ class ChatViewModelQueuedTurnTest {
             runCurrent()
             assertThat(vm.uiState.value.messageQueue).hasSize(1)
             assertThat(vm.uiState.value.isEditingQueued).isFalse()
-            assertThat(vm.uiState.value.error).isEqualTo(ChatNotice.QUEUE_WITHDRAW_REFUSED.marker())
+            assertThat(vm.uiState.value.error).isEqualTo(ChatNotice.QUEUE_WITHDRAW_UNCONFIRMED.marker())
 
             vm.cancelQueued(row.localId)
             runCurrent()
@@ -1643,6 +1723,72 @@ class ChatViewModelQueuedTurnTest {
 
             assertThat(vm.uiState.value.displayMessages.map { it.message.messageId })
                 .contains("assistant-queued")
+        }
+
+    @Test
+    fun `a turn the server admits shows its user message while it streams, once`() =
+        queuedTurnTest { vm ->
+            vm.onInputChanged(TEXT)
+            vm.queueMessage()
+            runCurrent()
+
+            val previousReply = Message(
+                messageId = "assistant-1",
+                conversationId = CONVERSATION_ID,
+                parentMessageId = USER_MESSAGE_ID,
+                text = "done",
+                isCreatedByUser = false,
+            )
+            resumedStream.emit(StreamEvent.Final(responseMessage = previousReply))
+            runCurrent()
+
+            // The server re-parents the turn onto the reply and runs it under an id of its own;
+            // the screen doesn't reload while the reply streams, so its rows stay as they were.
+            coEvery { chatRepository.checkStreamStatus(eq(CONVERSATION_ID), any()) } returns
+                ChatStatusResponse(
+                    active = true,
+                    createdAt = EPOCH + 1,
+                    resumeState = StatusResumeState(
+                        userMessage = StatusResumeUserMessage(
+                            messageId = "user-queued",
+                            conversationId = CONVERSATION_ID,
+                            parentMessageId = "assistant-1",
+                            text = TEXT,
+                        ),
+                    ),
+                )
+            serverRows[0] = serverRows[0].copy(status = QueuedTurnStatus.ADMITTED)
+            advanceTimeBy(3_000)
+            runCurrent()
+
+            assertThat(vm.uiState.value.isStreaming).isTrue()
+            val tail = vm.uiState.value.displayMessages.last().message
+            assertThat(tail.messageId).isEqualTo("user-queued")
+            assertThat(tail.text).isEqualTo(TEXT)
+            assertThat(tail.isCreatedByUser).isTrue()
+
+            val request = Message(
+                messageId = "user-queued",
+                conversationId = CONVERSATION_ID,
+                parentMessageId = "assistant-1",
+                text = TEXT,
+                isCreatedByUser = true,
+            )
+            val reply = Message(
+                messageId = "assistant-queued",
+                conversationId = CONVERSATION_ID,
+                parentMessageId = "user-queued",
+                text = "Here is the summary.",
+                isCreatedByUser = false,
+            )
+            resumedStream.emit(StreamEvent.Final(requestMessage = request, responseMessage = reply))
+            runCurrent()
+
+            assertThat(vm.uiState.value.displayMessages.map { it.message.messageId })
+                .containsExactly(
+                    "user-0", "assistant-0", USER_MESSAGE_ID, "assistant-1", "user-queued", "assistant-queued",
+                )
+                .inOrder()
         }
 
     private fun receiptFor(request: EnqueueQueuedTurnRequest) = AgentQueuedTurnReceipt(

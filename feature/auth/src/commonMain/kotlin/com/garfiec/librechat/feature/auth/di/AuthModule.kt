@@ -29,7 +29,9 @@ val authModule = module {
             accountSwitcher = get(),
             serverLock = get(),
             accountRoster = get(),
+            savedStateHandle = get(),
             addAccount = params.getOrNull() ?: false,
+            gateAccess = get(),
         )
     }
     viewModelOf(::LoginViewModel)
@@ -42,7 +44,9 @@ val authModule = module {
     viewModel { params ->
         VerifyEmailViewModel(
             userRepository = get(),
-            initialEmail = params.getOrNull(),
+            accountSwitcher = get(),
+            initialEmail = params.getOrNull<String>(),
+            sendNow = params.getOrNull<Boolean>() ?: false,
         )
     }
     viewModelOf(::ForgotPasswordViewModel)
@@ -52,6 +56,7 @@ val authModule = module {
             configRepository = get(),
             accountSwitcher = get(),
             serverDataStore = get(),
+            bannerRepository = get(),
             initialUserId = params.getOrNull(),
             initialToken = params.getOrNull(),
         )
@@ -65,6 +70,7 @@ val authModule = module {
     viewModel { params ->
         TwoFactorSetupViewModel(
             authRepository = get(),
+            configRepository = get(),
             tempToken = params.get(),
         )
     }

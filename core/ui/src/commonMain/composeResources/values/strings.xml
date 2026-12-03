@@ -325,6 +325,8 @@
     <string name="acl_error_busy">Another change to this access is in progress. Try again in a moment.</string>
     <string name="acl_error_unavailable">Access can't be changed right now. Try again shortly.</string>
     <string name="acl_error_audit_unavailable">Access wasn't changed because the server couldn't record the change. Try again shortly.</string>
+    <string name="acl_error_principal_preparation_failed">Couldn't prepare the people or groups to share with. Try again.</string>
+    <string name="acl_error_directory_unavailable">The directory is unavailable. Try again shortly.</string>
     <string name="acl_error_load">Couldn't load who has access.</string>
     <string name="bookmarks">Bookmarks</string>
     <string name="bookmark_new">New bookmark</string>
@@ -393,9 +395,13 @@
     <string name="pr_state">State: %1$s</string>
     <!-- Badge with the pull request's checks. %1$s is a checks value, e.g. "Running" -->
     <string name="pr_checks">Checks: %1$s</string>
-    <!-- Second line of the chat menu's pull request item. %1$s is the state, %2$s the checks in lowercase, e.g. "Open · Checks running" -->
-    <string name="pr_menu_subtitle">%1$s · Checks %2$s</string>
-    <!-- Second line of the chat menu's pull request item when the repository has no checks. %1$s is the state -->
+    <!-- Second line of the chat menu's pull request item, and the composer's pull request chip. %1$s is the state or the pull request label, e.g. "Open · Checks passing" / "PR #482 · Checks passing" -->
+    <string name="pr_menu_subtitle_passing">%1$s · Checks passing</string>
+    <!-- Second line of the chat menu's pull request item, and the composer's pull request chip. %1$s is the state or the pull request label, e.g. "Open · Checks failing" / "PR #482 · Checks failing" -->
+    <string name="pr_menu_subtitle_failing">%1$s · Checks failing</string>
+    <!-- Second line of the chat menu's pull request item, and the composer's pull request chip. %1$s is the state or the pull request label, e.g. "Open · Checks running" / "PR #482 · Checks running" -->
+    <string name="pr_menu_subtitle_running">%1$s · Checks running</string>
+    <!-- Second line of the chat menu's pull request item, and the composer's pull request chip, when the repository has no checks. %1$s is the state or the pull request label, e.g. "Open · No checks" / "PR #482 · No checks" -->
     <string name="pr_menu_subtitle_no_checks">%1$s · No checks</string>
     <!-- Button that opens the pull request on GitHub -->
     <string name="pr_open_in_github">Open in GitHub</string>
@@ -458,4 +464,5 @@
     <string name="artifacts_mode_shadcnui_desc">Also teaches the AI a set of ready-made buttons, forms and cards (shadcn/ui) for better-looking interactive apps. Every message gets longer for the AI to read, so replies can be slower.</string>
     <string name="artifacts_mode_custom">Only my instructions</string>
     <string name="artifacts_mode_custom_desc">Turns off the built-in guidance, so the AI follows only the custom instructions you've written. It may not make artifacts unless your instructions explain how.</string>
+    <string name="topbar_more_options">More options</string>
 </resources>

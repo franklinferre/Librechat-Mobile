@@ -307,6 +307,8 @@
     <string name="acl_error_busy">Eine andere Änderung an diesem Zugriff läuft gerade. Versuch es gleich noch einmal.</string>
     <string name="acl_error_unavailable">Der Zugriff kann gerade nicht geändert werden. Versuch es in Kürze erneut.</string>
     <string name="acl_error_audit_unavailable">Der Zugriff wurde nicht geändert, weil der Server die Änderung nicht protokollieren konnte. Versuch es in Kürze erneut.</string>
+    <string name="acl_error_principal_preparation_failed">Die Personen oder Gruppen für die Freigabe konnten nicht vorbereitet werden. Versuch es erneut.</string>
+    <string name="acl_error_directory_unavailable">Das Verzeichnis ist nicht erreichbar. Versuch es in Kürze erneut.</string>
     <string name="acl_error_load">Die Zugriffsliste konnte nicht geladen werden.</string>
     <string name="bookmarks">Lesezeichen</string>
     <string name="bookmark_new">Neues Lesezeichen</string>
@@ -355,7 +357,9 @@
     <string name="pr_checks_none">Keine</string>
     <string name="pr_state">Status: %1$s</string>
     <string name="pr_checks">Checks: %1$s</string>
-    <string name="pr_menu_subtitle">%1$s · Checks %2$s</string>
+    <string name="pr_menu_subtitle_passing">%1$s · Checks erfolgreich</string>
+    <string name="pr_menu_subtitle_failing">%1$s · Checks fehlgeschlagen</string>
+    <string name="pr_menu_subtitle_running">%1$s · Checks laufen</string>
     <string name="pr_menu_subtitle_no_checks">%1$s · Keine Checks</string>
     <string name="pr_open_in_github">In GitHub öffnen</string>
     <string name="pr_open_in_gitlab">In GitLab öffnen</string>
@@ -410,4 +414,5 @@
     <string name="artifacts_mode_shadcnui_desc">Bringt der KI zusätzlich fertige Buttons, Formulare und Karten (shadcn/ui) für schönere interaktive Apps bei. Jede Nachricht wird für die KI länger, daher können Antworten langsamer kommen.</string>
     <string name="artifacts_mode_custom">Nur meine Anweisungen</string>
     <string name="artifacts_mode_custom_desc">Schaltet die eingebaute Anleitung aus, sodass die KI nur deinen eigenen benutzerdefinierten Anweisungen folgt. Ohne Erklärung darin erstellt sie eventuell keine Artefakte.</string>
+    <string name="topbar_more_options">Weitere Optionen</string>
 </resources>

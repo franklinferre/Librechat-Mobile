@@ -315,6 +315,8 @@
     <string name="acl_error_busy">Другое изменение этого доступа уже выполняется. Повторите попытку через мгновение.</string>
     <string name="acl_error_unavailable">Сейчас нельзя изменить доступ. Повторите попытку чуть позже.</string>
     <string name="acl_error_audit_unavailable">Доступ не изменён: сервер не смог зарегистрировать изменение. Повторите попытку чуть позже.</string>
+    <string name="acl_error_principal_preparation_failed">Не удалось подготовить пользователей или группы для общего доступа. Попробуйте ещё раз.</string>
+    <string name="acl_error_directory_unavailable">Каталог недоступен. Повторите попытку чуть позже.</string>
     <string name="acl_error_load">Не удалось загрузить список пользователей с доступом.</string>
     <string name="bookmarks">Закладки</string>
     <string name="bookmark_new">Новая закладка</string>
@@ -367,7 +369,9 @@
     <string name="pr_checks_none">Нет</string>
     <string name="pr_state">Статус: %1$s</string>
     <string name="pr_checks">Проверки: %1$s</string>
-    <string name="pr_menu_subtitle">%1$s · Проверки: %2$s</string>
+    <string name="pr_menu_subtitle_passing">%1$s · Проверки: пройдены</string>
+    <string name="pr_menu_subtitle_failing">%1$s · Проверки: не пройдены</string>
+    <string name="pr_menu_subtitle_running">%1$s · Проверки: выполняются</string>
     <string name="pr_menu_subtitle_no_checks">%1$s · Нет проверок</string>
     <string name="pr_open_in_github">Открыть в GitHub</string>
     <string name="pr_open_in_gitlab">Открыть в GitLab</string>
@@ -422,4 +426,5 @@
     <string name="artifacts_mode_shadcnui_desc">Дополнительно учит ИИ набору готовых кнопок, форм и карточек (shadcn/ui) для более красивых интерактивных приложений. Каждое сообщение становится длиннее для ИИ, поэтому ответы могут приходить медленнее.</string>
     <string name="artifacts_mode_custom">Только мои инструкции</string>
     <string name="artifacts_mode_custom_desc">Отключает встроенные указания: ИИ следует только вашим собственным инструкциям. Без объяснения в них он может не создавать артефакты.</string>
+    <string name="topbar_more_options">Дополнительно</string>
 </resources>

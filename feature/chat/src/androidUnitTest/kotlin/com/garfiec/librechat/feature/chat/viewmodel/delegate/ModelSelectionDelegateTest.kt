@@ -22,6 +22,7 @@ import com.garfiec.librechat.feature.chat.viewmodel.ConversationMetaState
 import com.garfiec.librechat.feature.chat.viewmodel.ModelChoice
 import com.garfiec.librechat.feature.chat.viewmodel.ModelSelectionHandle
 import com.garfiec.librechat.feature.chat.viewmodel.ModelSelectionState
+import com.garfiec.librechat.feature.chat.viewmodel.hasNotice
 import com.google.common.truth.Truth.assertThat
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -265,8 +266,9 @@ class ModelSelectionDelegateTest {
         delegate.refilterModels(isNewConversation = false)
         advanceUntilIdle()
 
-        // Kept: the agents list is one capped page, so absence from it does not prove the id
-        // is stale, and refilter must not swap the chat onto another model.
+        // Kept: the agents list leaves out agents the user can't view and ones created since it was
+        // cached, so absence from it does not prove the id is stale, and refilter must not swap the
+        // chat onto another model.
         assertThat(handle.state.selectedEndpoint).isEqualTo(EndpointConstants.AGENTS)
         assertThat(handle.state.selectedModel).isEqualTo("gpt-4o")
     }
@@ -305,6 +307,27 @@ class ModelSelectionDelegateTest {
             filterModelsByEndpoint(
                 raw,
                 mapOf(EndpointConstants.AGENTS to EndpointConfig(), "openAI" to EndpointConfig()),
+            ),
+        ).containsExactly("openAI", listOf("gpt-4o"))
+    }
+
+    @Test
+    fun filterModelsByEndpointNeverYieldsAnAssistantsGroup() {
+        val raw = mapOf(
+            "assistants" to listOf("gpt-5.2"),
+            "azureAssistants" to listOf("gpt-4o"),
+            "openAI" to listOf("gpt-4o"),
+        )
+
+        assertThat(filterModelsByEndpoint(raw, emptyMap())).containsExactly("openAI", listOf("gpt-4o"))
+        assertThat(
+            filterModelsByEndpoint(
+                raw,
+                mapOf(
+                    "assistants" to EndpointConfig(),
+                    "azureAssistants" to EndpointConfig(),
+                    "openAI" to EndpointConfig(),
+                ),
             ),
         ).containsExactly("openAI", listOf("gpt-4o"))
     }
@@ -571,6 +594,25 @@ class ModelSelectionDelegateTest {
 
         assertThat(handle.state.error).isNull()
         assertThat(handle.state.agents).hasSize(1)
+    }
+
+    @Test
+    fun agentsRetrySuccessKeepsNoticeQueuedBehindItsFailure() = runTest {
+        val scope = TestScope(StandardTestDispatcher(testScheduler))
+        val handle = newHandle(scope, uiState(error = "other notice"))
+        val delegate = newDelegate(handle)
+        allowAgents()
+        coEvery { agentRepository.getAgents() } returns Result.Error(RuntimeException("boom"))
+
+        delegate.loadAgents(isNewConversation = false)
+        advanceUntilIdle()
+
+        coEvery { agentRepository.getAgents() } returns Result.Success(listOf(Agent(id = "agent_1")))
+        delegate.retryAgentsIfFailed(isNewConversation = false)
+        advanceUntilIdle()
+
+        assertThat(handle.state.error).isEqualTo("other notice")
+        assertThat(handle.state.hasNotice("Could not load available agents")).isFalse()
     }
 
     @Test

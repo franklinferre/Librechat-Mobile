@@ -6,8 +6,10 @@ import com.garfiec.librechat.core.model.StreamEvent
 import com.garfiec.librechat.feature.chat.util.buildActiveMessagePath
 import com.garfiec.librechat.feature.chat.util.mergeFinalMessagesInMemory
 import com.garfiec.librechat.feature.chat.util.resolvedResponseMessage
+import com.garfiec.librechat.feature.chat.util.treeParentKeyOf
 import com.garfiec.librechat.feature.chat.viewmodel.ChatScreenState
 import com.garfiec.librechat.feature.chat.viewmodel.MessageTreeHandle
+import com.garfiec.librechat.feature.chat.viewmodel.PendingUnpin
 
 /**
  * Owns the message-tree branch state and the in-place streaming anchor — the parts
@@ -33,16 +35,23 @@ class MessageTreeDelegate(
         // streaming reply back to the end. rerunEdit/regenerateMessage are likewise
         // gated on isStreaming; this closes the same gap for sibling navigation.
         if (handle.state.isStreaming) return
-        // Only mutate the branch selection; the observeMessages/activeBranches combine in
-        // loadConversation recomputes displayMessages off the Main thread in response, so the
-        // tree walk no longer runs synchronously on this UI click path.
+        // In a saved chat only the branch selection changes; the observeMessages/activeBranches
+        // combine in loadConversation recomputes displayMessages off the Main thread in response.
+        // A temporary chat has no such observer, so its path is rebuilt here.
         handle.update {
             val newBranches = content.activeBranches.toMutableMap()
             newBranches[parentMessageId] = siblingIndex
             // The context gauge is left alone: ContextProjectionDelegate re-resolves it from the
             // rebuilt displayMessages one dispatch later. Clearing it here would flash the gauge
             // hidden in between.
-            content = content.copy(activeBranches = newBranches)
+            content = if (conversation.isTemporaryChat) {
+                content.copy(
+                    activeBranches = newBranches,
+                    displayMessages = buildActiveMessagePath(content.messages, newBranches),
+                )
+            } else {
+                content.copy(activeBranches = newBranches)
+            }
         }
     }
 
@@ -99,16 +108,6 @@ class MessageTreeDelegate(
      * it. The optimistic user message was never written to Room during streaming, so this is what
      * keeps it on reopen. Temp chats ignore the return value.
      */
-    /**
-     * Names the response that is about to take over from the streaming bubble, for the one path
-     * that never reaches [finalizeChatDisplay]: a live comparison turn, which rebuilds from a
-     * background reload. The message is not in the tree yet — the flag is only an id, and the
-     * reload's emission is what makes it match.
-     */
-    fun markSettled(messageId: String?) {
-        handle.update { content = content.copy(justSettledMessageId = messageId) }
-    }
-
     fun finalizeChatDisplay(event: StreamEvent.Final, optimisticUserMessageId: String? = null): List<Message> {
         // Defensive: upstream 0.8.7 sets responseMessage.attachments before saving, but the app
         // supports a backend version range. If the Final payload omitted a file that streamed in
@@ -117,6 +116,7 @@ class MessageTreeDelegate(
         val streamedAttachments = handle.state.streamingAttachments
         val response = event.resolvedResponseMessage()?.let { mergeStreamedAttachments(it, streamedAttachments) }
         val finalMessages = listOfNotNull(event.requestMessage, response)
+        val isTemporary = handle.state.isTemporaryChat
         // Retiring the streaming bubble (clearing the streaming fields) and swapping in the
         // finalized message MUST be ONE update: with a Main.immediate StateFlow every write is
         // observed, so two updates leave a frame where the bubble is gone but the reply isn't
@@ -127,16 +127,31 @@ class MessageTreeDelegate(
             } else {
                 mergeFinalMessagesInMemory(content.messages, finalMessages, optimisticUserMessageId)
             }
+            // A sibling this turn added (an edit, retry or regenerate) is shown over any pin on its
+            // parent. Only a temp chat writes the map now; elsewhere the Room reconcile drops the pins
+            // once it reads the turn (see MessagesState.unpinWhenCached).
+            val unpinKeys = appendedSiblingKeys(
+                content.messages, mergedMessages, event, response, optimisticUserMessageId, content.isCompacting,
+            )
+                .filterTo(HashSet()) { it in content.activeBranches }
+            val branches = content.activeBranches - unpinKeys
             // Retire the streaming bubble and swap in the finalized message in ONE slice copy —
             // all these fields live in `content`, so this stays a single StateFlow emission and
             // the completion-flash invariant holds structurally.
             content = content.copy(
                 messages = mergedMessages,
-                displayMessages = buildActiveMessagePath(mergedMessages, content.activeBranches),
+                displayMessages = buildActiveMessagePath(mergedMessages, branches),
+                activeBranches = if (isTemporary) branches else content.activeBranches,
+                // Keyed on the row cacheTurn writes: the response, or the request of a stopped turn.
+                unpinWhenCached = finalMessages.lastOrNull()
+                    ?.takeUnless { isTemporary || unpinKeys.isEmpty() }
+                    ?.let { PendingUnpin(it.messageId, content.unpinWhenCached?.keys.orEmpty() + unpinKeys) }
+                    ?: content.unpinWhenCached,
                 screenState = ChatScreenState.ACTIVE,
                 isStreaming = false,
                 streamingContent = "",
                 streamingThinking = "",
+                streamingSummary = "",
                 // The stream is over, so no retry can be pending. Matters for a Final that
                 // lands while a reconnect banner is up (e.g. a stop during a retry window):
                 // without this the stale banner survives the finalize.
@@ -169,6 +184,29 @@ class MessageTreeDelegate(
     }
 
     /**
+     * The `activeBranches` keys under which this Final put a new sibling: the request's when it took
+     * this turn's optimistic slot or had no reply in [before] (a re-attached edit or retry has no
+     * optimistic id), and the response's when its id wasn't in [before].
+     * A compaction's request is the existing branch leaf, so it never counts as new.
+     */
+    private fun appendedSiblingKeys(
+        before: List<Message>,
+        merged: List<Message>,
+        event: StreamEvent.Final,
+        response: Message?,
+        optimisticUserMessageId: String?,
+        isCompaction: Boolean,
+    ): Set<String> = buildSet {
+        val requestId = event.requestMessage?.messageId ?: response?.parentMessageId
+        val requestIsNew = optimisticUserMessageId != null ||
+            (!isCompaction && before.none { it.parentMessageId == requestId })
+        if (requestId != null && requestIsNew) treeParentKeyOf(merged, requestId)?.let(::add)
+        if (response != null && before.none { it.messageId == response.messageId }) {
+            treeParentKeyOf(merged, response.messageId)?.let(::add)
+        }
+    }
+
+    /**
      * Un-sends the current turn after an early abort: the Stop landed before the server's
      * `created` milestone, so nothing was persisted — not even the user message. Keeping the
      * optimistic bubble would bake in a known inconsistency (the next sync silently drops it),
@@ -195,6 +233,7 @@ class MessageTreeDelegate(
                 isStreaming = false,
                 streamingContent = "",
                 streamingThinking = "",
+                streamingSummary = "",
                 retryInfo = null,
                 activeToolCalls = emptyList(),
                 sandboxStartingToolCallIds = emptySet(),

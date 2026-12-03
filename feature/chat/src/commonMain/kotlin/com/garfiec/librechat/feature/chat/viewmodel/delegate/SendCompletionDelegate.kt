@@ -1,6 +1,7 @@
 package com.garfiec.librechat.feature.chat.viewmodel.delegate
 
 import co.touchlab.kermit.Logger
+import com.garfiec.librechat.core.common.BackendVersion
 import com.garfiec.librechat.core.common.identity.AccountId
 import com.garfiec.librechat.core.common.result.Result
 import com.garfiec.librechat.core.common.result.getOrNull
@@ -19,7 +20,9 @@ import com.garfiec.librechat.feature.chat.viewmodel.ChatNotice
 import com.garfiec.librechat.feature.chat.viewmodel.NOTICE_TAG
 import com.garfiec.librechat.feature.chat.viewmodel.NewChatSelectionHandoff
 import com.garfiec.librechat.feature.chat.viewmodel.SendCompletionHandle
+import com.garfiec.librechat.feature.chat.viewmodel.hasNotice
 import com.garfiec.librechat.feature.chat.viewmodel.isRealTitle
+import com.garfiec.librechat.feature.chat.viewmodel.latestNotice
 import com.garfiec.librechat.feature.chat.viewmodel.noticeLabel
 import com.garfiec.librechat.feature.chat.viewmodel.shouldRequestTitleGeneration
 import kotlinx.coroutines.NonCancellable
@@ -55,6 +58,11 @@ class SendCompletionDelegate(
 ) {
 
     private var titleGenerationRequested = false
+
+    /** Only a server that stamps `lastResponseAt` (0.8.9-rc1+) tells a saved error turn from an unsaved one. */
+    private fun isUnsavedError(event: StreamEvent.Final): Boolean =
+        event.isUnsavedError &&
+            handle.state.gates.backendVersion?.let { BackendVersion.isCompatibleOrNewer(it, "0.8.9-rc1") } == true
 
     /**
      * Handles the `created` milestone: migrates the new-chat draft onto the real
@@ -104,16 +112,16 @@ class SendCompletionDelegate(
                 conversationId,
                 sent.selection.choice,
                 optimisticUserMessage,
-                skillsToggle = sent.skillsToggle.takeIf { sent.activeSpecSkills == null },
+                skillsToggle = sent.skillsToggle.takeIf { !sent.specGovernsSkills },
                 stagedManualSkills = staged,
-                skillsNotSentNotice = staged.isNotEmpty() && sent.error == ChatNotice.SKILLS_NOT_SENT.marker(),
-                sentWithoutWorkspaceNotice = navigatesNow && sent.error == ChatNotice.CODE_WORKSPACE_SENT_WITHOUT.marker(),
+                skillsNotSentNotice = staged.isNotEmpty() && sent.hasNotice(ChatNotice.SKILLS_NOT_SENT.marker()),
+                sentWithoutWorkspaceNotice = navigatesNow && sent.hasNotice(ChatNotice.CODE_WORKSPACE_SENT_WITHOUT.marker()),
                 modelParameters = sent.modelParameters,
                 specTools = sent.selection.specTools,
             )
             Diag.d(
                 tag = NOTICE_TAG,
-                attrs = mapOf("navigatesNow" to navigatesNow.toString(), "notice" to noticeLabel(sent.error)),
+                attrs = mapOf("navigatesNow" to navigatesNow.toString(), "notice" to noticeLabel(sent.latestNotice)),
             ) { "handoff put for $conversationId" }
             carrySkillsToggle(conversationId, isTemporary)
             if (navigatesNow) {
@@ -175,11 +183,14 @@ class SendCompletionDelegate(
         // them from the conversation list, so don't cache them to Room either (it would
         // leak a temp chat into the local list the server hides).
         val isTemporary = handle.state.isTemporaryChat || finalConversation?.isTemporary == true
+        // An error turn the server never saved is shown, never stored: a cached row or title
+        // request would name a conversation or turn the server doesn't have.
+        val unsaved = isUnsavedError(event)
         // An aborted final carries only a stub conversation — `{ conversationId }` plus a
         // hardcoded "New Chat" title — not the real record. Caching it would overwrite the good
         // row (title included) with placeholder data, which the web client never notices because
         // it has no local store. Skip the save; the title refresh below re-reads the real one.
-        if (finalConversation?.conversationId != null && !isTemporary && !aborted) {
+        if (finalConversation?.conversationId != null && !isTemporary && !aborted && !unsaved) {
             // A completed frame can still carry the placeholder title: its conversation is the row
             // as the reply's write returned it, which can predate the title's save. The web keeps
             // a real title it already holds over that (final.ts); so does this client, in memory and in Room.
@@ -195,9 +206,9 @@ class SendCompletionDelegate(
             }
         }
         if (conversationId != null) {
-            if (isTemporary) {
+            if (isTemporary || unsaved) {
                 // SECURITY: do not remove — temp-chat data-at-rest guard.
-                // Temp chats are never persisted: don't round-trip through the Room
+                // Temp chats are never written to Room: don't round-trip through the Room
                 // read-through (which would upsert the message rows to disk). Drive the
                 // display from the final event in memory instead. Title generation is
                 // also skipped server-side for temp chats, so there's nothing to refresh.
@@ -208,9 +219,10 @@ class SendCompletionDelegate(
                     // per-agent attribution (added agent suffixed ____N). The Final event doesn't
                     // model that split, so reload from the server to materialize the attributed
                     // message; ChatContent then renders each pane from its own parts, and reopen
-                    // rehydration reads the same attribution. (The live panes were already
-                    // finalized in memory by comparisonDelegate.onFinal.)
-                    treeDelegate.markSettled(event.resolvedResponseMessage()?.messageId)
+                    // rehydration reads the same attribution. Until it lands the reply is put in
+                    // from the Final, where each pane draws its frozen lane text: without it neither
+                    // pane has a reply and both end scrolled to the question.
+                    treeDelegate.finalizeChatDisplay(event, optimisticUserMessageId)
                     reloadConversation(conversationId)
                 } else {
                     // The Final event is authoritative (it echoes the server-adopted ids, PR
